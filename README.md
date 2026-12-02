@@ -178,7 +178,7 @@ rather than to the survey.
 
 ### Stage 2 — `prepare <survey>`
 
-For each block of training stars (`prepare.SURVEYS`, `--block-size`):
+For each block of training stars (`registry.SURVEYS`, `--block-size`):
 
 * if the survey table carries a Gaia DR3 id (`SurveySpec.gaia_id_col`), query
   `WHERE source_id IN (...)` and match by id;

@@ -66,8 +66,9 @@ Decisions that came out of testing:
   strings (`ph_qual`) that astropy writes as the invalid `P3A()`; `_fits_safe`
   converts them.
 
-Acceptance for the 300-star sample: SDSS 141/299, 2MASS 256/299 (footprint
-limited), median separation ~0.1–0.2″.
+Acceptance for the 300-star sample: SDSS 141/299, Pan-STARRS1 187/299,
+2MASS 256/299, unWISE 280/299 (footprint limited), median separation
+~0.1–0.2″.
 
 ## Phase 4 — joint table and training (done, smoke-tested)
 
@@ -83,6 +84,13 @@ limited), median separation ~0.1–0.2″.
 
 Acceptance: the loss decreases monotonically on the tiny sample; no NaNs; the
 per-band residuals are centred.
+
+Observed on the 299-star, 18-band sample (tiny network, 40 epochs): mean
+`-ln p` per star falls from 7.5e5 to 1.8e3, and the validation curve tracks the
+training curve.  The residual scale is still dominated by the model's
+spectral-shape error, which `E` partly absorbs (see
+`notes/model_and_solver.md`); a converged run needs the production network and
+the full sample.
 
 ## Phase 5 — diagnostics and validation (next)
 
