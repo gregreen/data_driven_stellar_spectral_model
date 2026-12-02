@@ -135,11 +135,18 @@ def _sky_panel(ax, ra, dec, LogNorm) -> None:
 def _counts_panel(ax, bands, counts_per_band) -> None:
     ax.bar(np.arange(len(bands)), counts_per_band, color="0.35")
     ax.set_xticks(np.arange(len(bands)))
-    ax.set_xticklabels(bands, rotation=0, ha="center", fontsize=9)
+    # Twelve J-PLUS bands on a third of the figure need rotated labels.
+    rotate = len(bands) > 6 or max(len(b) for b in bands) > 4
+    ax.set_xticklabels(
+        bands,
+        rotation=60 if rotate else 0,
+        ha="right" if rotate else "center",
+        fontsize=8 if rotate else 9,
+    )
     ax.set_ylabel("sources with a detection", fontsize=9)
     ax.set_title("Sources per band", fontsize=10)
     for i, n in enumerate(counts_per_band):
-        ax.text(i, n, str(n), ha="center", va="bottom", fontsize=7)
+        ax.text(i, n, str(n), ha="center", va="bottom", fontsize=7, rotation=90 if rotate else 0)
     ax.margins(y=0.15)
 
 
@@ -171,14 +178,17 @@ def _filter_panel(ax, key: str, bands, bandset) -> None:
         pivot = float(bandset.pivot[j])
         pivot_um = pivot * 1e-4
         ax.axvline(pivot_um, color=cmap(i / n), lw=0.6, ls=":")
+        # Stagger the labels vertically: with twelve J-PLUS bands the narrow
+        # filters crowd into a few hundred Angstrom of x axis.
         ax.text(
             pivot_um,
-            1.03,
+            1.03 + 0.08 * (i % 3),
             band,
             color=cmap(i / n),
-            fontsize=8,
+            fontsize=7,
             ha="center",
             va="bottom",
+            rotation=90 if n > 6 else 0,
             fontweight="bold",
         )
         # Restrict the axis to the region where this response is non-negligible.
@@ -188,7 +198,7 @@ def _filter_panel(ax, key: str, bands, bandset) -> None:
             hi = max(hi, float(above.max()))
     if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
         ax.set_xlim(lo / 1.03, hi * 1.03)
-    ax.set_ylim(0.0, 1.18)
+    ax.set_ylim(0.0, 1.45 if n > 6 else 1.25)
     ax.xaxis.set_major_locator(mticker.MaxNLocator(nbins=6))
     ax.set_xlabel(r"$\lambda$ [$\mu$m]", fontsize=9)
     ax.set_ylabel(r"$T(\lambda)$ / max", fontsize=9)
@@ -218,7 +228,7 @@ def _scatter_panel(ax, x, y, xlabel, ylabel, title, LogNorm, invert_y=False) -> 
     ax.set_title(title, fontsize=10)
     ax.tick_params(labelsize=8)
 
-    if len(x) < 30:
+    if len(x) < 100:
         # A handful of stars reads better as points than as an almost empty
         # hexbin (VVV, DECaPS2 and GLIMPSE all match only a few dozen stars).
         ax.scatter(x, y, s=20, color="tab:blue", alpha=0.85, lw=0)
@@ -228,7 +238,7 @@ def _scatter_panel(ax, x, y, xlabel, ylabel, title, LogNorm, invert_y=False) -> 
             extent=(lo - pad_x, hi + pad_x, lo_y - pad_y, hi_y + pad_y),
         )
         cb = ax.get_figure().colorbar(hb, ax=ax, fraction=0.046, pad=0.02)
-        cb.set_label("sources per cell", fontsize=7)
+        cb.set_label("sources", fontsize=7, labelpad=2)
         cb.ax.tick_params(labelsize=6)
 
     if invert_y:
@@ -341,7 +351,9 @@ def survey_overview(
             color,
             absmag,
             f"{bands[0]}-{bands[1]}",
-            f"M_{{{bands[0]}}}",
+            # Mathtext needs the dollars; a bare "M_{J}" is drawn literally.
+            # \mathrm keeps multi-character band names (Ks, 3.6) upright.
+            rf"$M_{{\mathrm{{{bands[0]}}}}}$",
             f"Color-magnitude ({int(good.sum())} with parallax)",
             LogNorm,
             invert_y=True,
