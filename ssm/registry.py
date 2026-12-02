@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Dict, List, Tuple
 
 from .surveys import panstarrs, sdss, twomass, unwise
-from .surveys.base import BandSpec, SurveySpec
+from .surveys.base import BandSpec, SurveySpec, band_space
 
 #: DO NOT REORDER.  Append only.
 SURVEYS: Tuple[SurveySpec, ...] = (
@@ -49,23 +49,30 @@ def survey(key: str) -> SurveySpec:
         ) from None
 
 
-def all_bands() -> List[Tuple[str, str, str]]:
-    """``(survey, band, svo_id)`` in the frozen band order."""
-    bands: List[Tuple[str, str, str]] = []
+def all_bands() -> List[Tuple[str, str, str, int, float]]:
+    """``(survey, band, svo_id, space, ab_offset)`` in the frozen band order.
+
+    ``space`` is the native space in which the band's likelihood is evaluated:
+    0 flux, 1 AB magnitude, 2 Vega magnitude.  ``ab_offset`` is ``AB - Vega``
+    and is used only for Vega-magnitude bands.
+    """
+    bands: List[Tuple[str, str, str, int, float]] = []
     for spec in SURVEYS:
         for band in spec.bands:
-            bands.append((spec.key, band.name, band.svo_id))
+            bands.append(
+                (spec.key, band.name, band.svo_id, band_space(band), band.ab_offset)
+            )
     for band in GAIA_BANDS:
-        bands.append(("gaia", band.name, band.svo_id))
+        bands.append(("gaia", band.name, band.svo_id, band_space(band), band.ab_offset))
     return bands
 
 
 def band_names() -> Tuple[str, ...]:
-    return tuple(f"{survey}_{name}" for survey, name, _ in all_bands())
+    return tuple(f"{survey}_{name}" for survey, name, *_ in all_bands())
 
 
 def band_index() -> Dict[Tuple[str, str], int]:
     return {
         (survey, name): i
-        for i, (survey, name, _) in enumerate(all_bands())
+        for i, (survey, name, *_) in enumerate(all_bands())
     }

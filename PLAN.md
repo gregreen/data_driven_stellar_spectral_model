@@ -56,6 +56,10 @@ Acceptance: 299/300 stars returned for a 300-star sample (one source is not in
 - [x] `panstarrs` (GAVO `gps1.main`, grizy).
 - [x] `unwise` (IRSA `unwise_2019`, W1/W2, nanomaggies; **not AllWISE**).
 - [x] Gaia `G/BP/RP` attached from the prior table, no extra download.
+- [x] One diagnostic overview per survey (`plots/<key>/overview.png`): sky
+      distribution/density, sources per band, filter profiles restricted to
+      their nonzero range, color-color diagrams, color-absolute-magnitude
+      diagram for stars with a good parallax.
 
 Decisions that came out of testing:
 
@@ -74,8 +78,9 @@ Acceptance for the 300-star sample: SDSS 141/299, Pan-STARRS1 187/299,
 
 - [x] `ssm build-observations`: dense `(n_star, n_band)` magnitudes/sigmas/mask,
       parallax, prior mean/covariance/Cholesky.
-- [x] Intrinsic-spectrum ResNet with blackbody-initialised output bias.
-- [x] Extinction `R(λ|ξ)` with CCM89 initialisation and `R(5500 Å)=1`.
+- [x] Intrinsic-spectrum ResNet: a blackbody at the star's own $T_{\rm eff}$
+      plus a learned residual.
+- [x] Extinction `R(λ|ξ)` with CCM89 initialization and `R(5500 Å)=1`.
 - [x] Per-band zero point and quadratic filter-shape correction.
 - [x] Gauss-Newton per-star solve (7 latent parameters, trust region, ridge).
 - [x] Interlaced Adam step on the global parameters.
@@ -83,7 +88,7 @@ Acceptance for the 300-star sample: SDSS 141/299, Pan-STARRS1 187/299,
       latents.npz,history.json,training_curve.png}`.
 
 Acceptance: the loss decreases monotonically on the tiny sample; no NaNs; the
-per-band residuals are centred.
+per-band residuals are centered.
 
 Observed on the 299-star, 18-band sample (tiny network, 40 epochs): mean
 `-ln p` per star falls from 7.5e5 to 1.8e3, and the validation curve tracks the
@@ -134,9 +139,10 @@ the full sample.
    Science-paper model.  A second shape parameter (e.g. a 2175 Å bump) is a
    natural extension; it requires a second $\Delta\ln R$ vector and a prior on
    each coefficient.
-2. **$E$ prior.**  Currently flat in $E\ge0$.  A 3-D dust-map prior (Bayestar /
-   Edenhofer) would constrain $E$ for nearby stars; the model already computes
-   $-\ln E$ and its gradient, so adding a Gaussian prior is a two-line change.
+2. **$E$ prior.**  Deliberately none: the model maximizes the joint
+   likelihood, so $E$ is fixed by each star's data.  A future 3-D dust-map prior
+   (Bayestar19 and CSFD) would be added as one more residual row for $\ln E$,
+   using the map value and uncertainty at the star's distance.
 3. **Absolute flux scale.**  With parallaxes present the flux scale is pinned.
    For a run without parallaxes there is a global degeneracy between the network
    output bias and the distance scale; document this before using such a run.

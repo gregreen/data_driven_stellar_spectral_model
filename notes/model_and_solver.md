@@ -42,37 +42,29 @@ J_theta = [L^T, 0]
 so `J_theta^T J_theta = P` and `-J_theta^T r_theta = -P (theta - m)`, which is
 the correct restoring step.
 
-## Why the E prior is log-normal
+## No prior on E
 
-A flat prior on `E >= 0` is the obvious choice and is what the Science paper
-uses (with a dust-map prior alongside it).  In the variable `e = ln E` it
-becomes
+The model maximizes the joint **likelihood**, so `E` enters the residual stack
+with no prior term: it is fixed by each star's own data.  Maximizing over
+`E = exp(e)` is the same as maximizing over `e`, so no Jacobian term is added
+either.  If a star's data leave `E` undetermined (one band, no parallax), that
+direction of the normal matrix is flat and the ridge drives the Gauss-Newton
+step to zero there rather than sending it anywhere.
 
-```
--ln p(e) = -e + const,
-```
+A future version may add a prior from a 3-D dust map (e.g. Bayestar19) and
+CSFD.  That would be one more residual row for `ln E`, with the map's value and
+uncertainty at the star's distance, and it is the right way to constrain stars
+whose photometry alone cannot separate `E` from distance.
 
-a constant gradient of `-1` and zero curvature.  There is no restoring force:
-for any star the model cannot fit, `E` grows until the trust region or the hard
-clip stops it, and the global extinction curve is dragged along.
-
-The prior used here is
-
-```
-ln E ~ N(ln 0.1, 0.8^2),
-```
-
-which contributes `(e - ln 0.1)/0.8` to the residual stack.  It is a placeholder
-for a 3-D dust-map prior (Bayestar / Edenhofer), which is the right long-term
-solution: the map gives `E` per sight line and distance, and the model then
-constrains only the *shape* family.
-
-Diagnostic: if the median fitted `E` sits several sigma from `ln 0.1`, the
-intrinsic spectrum has not converged.  A blackbody is bluer than a real star, so
-an under-trained network gets reddened by `E` instead of by its own output.
+Diagnostic: on an under-trained model `E` absorbs spectral-shape error (a
+blackbody is bluer than a real star, so the fit reddens it).  A large median
+`E` therefore usually means the intrinsic spectrum has not converged yet.
 
 ## Units
 
+* Photometric likelihoods stay in the catalog's native space: flux
+  (nanomaggies), AB magnitude, or Vega magnitude (`BandSet.space`).  A single
+  band is never converted just to fit a different convention.
 * `ln f_lambda` is the natural log of `f_lambda` in `1e-18 W m^-2 nm^-1`
   (`1e-16 erg s^-1 cm^-2 A^-1`).
 * `A = E R` is a log-flux attenuation in nepers.  `E` is not `E(B-V)`; at

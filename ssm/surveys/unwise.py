@@ -2,7 +2,7 @@
 
 Reference: Schlafly, Meisner & Green (2019), ApJ 886, 100.
 
-The unWISE catalogue reports fluxes in nanomaggies (AB), so the conversion is
+The unWISE catalog reports fluxes in nanomaggies (AB), so the conversion is
 ``m = 22.5 - 2.5 log10(flux)`` with no Vega offset.  We use the coadded
 (``flux_1``, ``flux_2``) measurements and keep sources that are primary
 detections with good quality flags and a small model fraction.
@@ -40,7 +40,7 @@ SPEC = SurveySpec(
     extra_columns=("qf_1", "qf_2", "nm_1", "nm_2", "fracflux_1", "fracflux_2",
                    "flux_1", "flux_2"),
     reference="Schlafly, Meisner & Green 2019, ApJ 886, 100",
-    notes="unWISE 2019 coadd catalogue; fluxes in nanomaggies (AB).",
+    notes="unWISE 2019 coadd catalog; fluxes in nanomaggies (AB).",
 )
 
 

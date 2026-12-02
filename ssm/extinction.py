@@ -4,12 +4,12 @@
     R(lambda | xi)    = exp(ln R0(lambda) + xi * dln R(lambda))
 
 ``ln R0`` and ``dln R`` are global vectors on the model wavelength grid.  The
-curve is normalised to ``R = 1`` at :data:`ssm.config.EXTINCTION_REF_WAVELENGTH`,
+curve is normalized to ``R = 1`` at :data:`ssm.config.EXTINCTION_REF_WAVELENGTH`,
 so ``E`` is the natural-log attenuation at 5500 A and the overall scale of
-``R0`` is not a free parameter (otherwise ``E`` and the normalisation would be
+``R0`` is not a free parameter (otherwise ``E`` and the normalization would be
 exactly degenerate).
 
-``dln R`` is initialised to a smooth tilt (not to zero) so that ``xi`` has a
+``dln R`` is initialized to a smooth tilt (not to zero) so that ``xi`` has a
 non-zero gradient from the first step.
 """
 
@@ -61,7 +61,7 @@ def ccm89_a_over_ebv(lam_angstrom: np.ndarray, rv: float = 3.1) -> np.ndarray:
 
 
 def initial_ln_r0(grid: WavelengthGrid, rv: float = 3.1) -> np.ndarray:
-    """Starting point for ``ln R0``: CCM89 with R_V=3.1, normalised at 5500 A."""
+    """Starting point for ``ln R0``: CCM89 with R_V=3.1, normalized at 5500 A."""
     a_over_ebv = ccm89_a_over_ebv(grid.lam, rv=rv)
     ref = np.interp(
         EXTINCTION_REF_WAVELENGTH, grid.lam, a_over_ebv

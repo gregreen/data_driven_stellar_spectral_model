@@ -41,9 +41,11 @@ What to add
 -----------
 1. ``ssm/surveys/gaia_xp.py``: download coefficients + covariance by block of
    source ids from the Gaia archive / the Flatiron HDF5 mirror.
-2. A ``gaia_xp`` observable that returns ``(residual, jacobian)`` exactly like
-   ``photometry.residual``.
-3. Two entries in ``GlobalParams`` and their priors in ``train.regularization``.
+2. A ``gaia_xp`` observable implementing
+   ``residual(spectrum, data, **static)`` -- it must read
+   ``spectrum.ln_f`` and never call the spectral model itself.
+3. Two entries in ``GlobalParams`` and their priors in
+   ``train.regularization``.
 """
 
 from __future__ import annotations

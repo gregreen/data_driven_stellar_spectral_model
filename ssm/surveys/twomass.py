@@ -5,7 +5,7 @@ Reference: Skrutskie et al. (2006), AJ 131, 1163.
 2MASS reports Vega magnitudes.  The AB-Vega offsets used here (J 0.91, H 1.39,
 Ks 1.85) are the ones used in Zhang, Green & Rix (2023), which in turn follow
 Blanton & Roweis (2007).  They are accurate to a few hundredths of a magnitude
-for the stellar colours in the training set, and the per-band zero point that
+for the stellar colors in the training set, and the per-band zero point that
 the model learns absorbs the residual.
 """
 

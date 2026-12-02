@@ -11,6 +11,11 @@ crossmatch routes exist, chosen by ``SurveySpec.gaia_id_col``:
   the association; we only keep the nearest match within the tolerance and
   apply the survey's own quality cuts.
 
+Photometry is written in the space the catalog reports (see
+``surveys.base.to_band_values``): flux for a flux catalog, AB magnitudes for an
+AB catalog, Vega magnitudes for a Vega catalog.  The likelihood is evaluated in
+that same space.
+
 Nothing here queries a sky region: the driver is always a block of training
 stars, which keeps the download proportional to the training set instead of to
 the survey.
@@ -123,12 +128,39 @@ def _nearest_per_star(star_index: np.ndarray, sep: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # The driver
 # ---------------------------------------------------------------------------
+def _make_overview(key: str, spec, table: Dict[str, np.ndarray], priors: Dict[str, np.ndarray]) -> str | None:
+    """Render ``plots/<key>/overview.png``; never raise."""
+    try:
+        from .config import FILTERS_PATH, diagnostic_dir
+
+        bandset = None
+        if Path(FILTERS_PATH).exists():
+            from .filters import load_band_set
+
+            bandset = load_band_set()
+        from .diagnostics import survey_overview
+
+        path = survey_overview(
+            key,
+            table,
+            priors,
+            bandset=bandset,
+            path=diagnostic_dir(key) / "overview.png",
+            label=spec.label,
+        )
+        return str(path) if path is not None else None
+    except Exception as exc:  # noqa: BLE001 - plotting must never fail preparation
+        log.warning("could not draw diagnostics for %s: %s", key, exc)
+        return None
+
+
 def prepare_survey(
     key: str,
     *,
     block_size: int = 500,
     max_blocks: int | None = None,
     force: bool = False,
+    make_plots: bool = True,
     priors_path: Path = PRIORS_PATH,
 ) -> Path:
     spec = registry.survey(key)
@@ -200,7 +232,7 @@ def prepare_survey(
     sub = {k: v[nearest] for k, v in sub.items()}
     sub_raw = {k: v[nearest] for k, v in sub_raw.items()}
 
-    # --- photometry -------------------------------------------------------
+    # --- photometry, in the catalog's native space ------------------------
     values = spec_band_values(key)(sub_raw, spec)
     out = {
         "star_index": sub["star_index"],
@@ -208,10 +240,10 @@ def prepare_survey(
         "dec": np.asarray(sub_raw["dec"], dtype=np.float64),
         "sep_arcsec": sub["sep"],
     }
-    for band, (mag, err) in values.items():
-        good = np.isfinite(mag) & np.isfinite(err) & (err > 0)
-        out[f"mag_{band}"] = np.where(good, mag, np.nan)
-        out[f"err_{band}"] = np.where(good, err, np.nan)
+    for band, (value, err) in values.items():
+        good = np.isfinite(value) & np.isfinite(err) & (err > 0)
+        out[f"value_{band}"] = np.where(good, value, np.nan)
+        out[f"error_{band}"] = np.where(good, err, np.nan)
 
     path = survey_path(key)
     io.write_h5(
@@ -247,12 +279,17 @@ def prepare_survey(
         "complete_bands": {
             band: int(
                 np.sum(
-                    np.isfinite(out[f"mag_{band}"]) & np.isfinite(out[f"err_{band}"])
+                    np.isfinite(out[f"value_{band}"])
+                    & np.isfinite(out[f"error_{band}"])
                 )
             )
             for band in values
         },
     }
+
+    if make_plots:
+        meta["plot"] = _make_overview(key, spec, out, priors)
+
     meta_path = survey_meta_path(key)
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     with open(meta_path, "w") as f:
@@ -283,12 +320,22 @@ def spec_band_values(key: str):
     return getattr(module, "band_values", to_band_values)
 
 
-def prepare_all(*, block_size: int = 500, max_blocks: int | None = None, force: bool = False):
+def prepare_all(
+    *,
+    block_size: int = 500,
+    max_blocks: int | None = None,
+    force: bool = False,
+    make_plots: bool = True,
+):
     out = {}
     for spec in registry.SURVEYS:
         try:
             out[spec.key] = prepare_survey(
-                spec.key, block_size=block_size, max_blocks=max_blocks, force=force
+                spec.key,
+                block_size=block_size,
+                max_blocks=max_blocks,
+                force=force,
+                make_plots=make_plots,
             )
         except Exception as exc:  # noqa: BLE001 - one bad survey must not stop the rest
             log.error("survey %s failed: %s", spec.key, exc)

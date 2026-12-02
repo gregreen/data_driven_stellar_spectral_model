@@ -1,77 +1,77 @@
 """The observable contract.
 
-Every observable answers one question: *given the underlying spectrum and the
-per-star latent parameters, what do I predict, and what is the whitened residual
-and its Jacobian with respect to the latents?*  Keeping the answer in
-``(residual, jacobian)`` form lets the same Gauss-Newton solver handle a
-photometric band (one number), a parallax (one number) or a full XP coefficient
-vector with a non-diagonal covariance -- the solver only ever sees a stacked
-residual vector and its Jacobian.
+Each observable is a pure function of **one** evaluation of the underlying
+spectrum:
 
-An observable module must provide:
+    def residual(spectrum: Spectrum, data, **static) -> array
 
-``name``
-    Short identifier, used in diagnostics.
-``predict(gp, latent, data)``
-    The predicted observable, shape ``(n_obs,)``.
-``residual(gp, latent, data)``
-    ``C^{-1/2} (data - predict)``, shape ``(n_obs,)``.  For a diagonal
-    covariance this is ``(data - predict) / sigma``.
-``jacobian(gp, latent, data)``
-    ``d residual / d latent``, shape ``(n_obs, 7)``.
+The driver (``ssm.latent.star_residual``) evaluates
 
-Only ``residual`` is required by the trainer: the Jacobian is obtained with
-``jax.jacfwd`` so that adding an observable never means writing derivatives by
-hand.  The explicit methods exist for documentation and for observables whose
-whitening is a matrix (Gaia XP), where an explicit implementation is cheaper and
-clearer than differentiating through a solve.
+    ln f_lambda(lambda | theta, ln r, E, xi)
+
+once per star per Gauss-Newton iteration and hands the result to every
+observable through ``spectrum``.  An observable must never call the spectral
+model itself.  With ~20 photometric bands, plus XP coefficients and Euclid
+spectra, recomputing the ResNet inside each observable would multiply the cost
+of every iteration by the number of observables for no reason.
+
+The Jacobian is still obtained with ``jax.jacfwd`` of the *stacked* residual
+(``ssm.latent.star_residual``).  Because every observable reads the same
+``spectrum.ln_f``, automatic differentiation differentiates one spectrum, not
+one per observable; forward mode costs of order seven spectrum evaluations (one
+per latent dimension) per star per iteration, however many observables there
+are.
+
+Observables that carry a non-diagonal covariance (Gaia XP, Euclid) return
+``L (data - prediction)`` with ``L^T L = C^{-1}``; the stacked residual is just
+concatenated, so the solver does not care.
+
+Layout of the stack, in order:
+
+    [photometry (n_band), parallax (1), theta prior (4), xi prior (1)]
 
 Notes on the observables implemented so far
 -------------------------------------------
 ``photometry.py``
-    One AB magnitude per band, diagonal errors, per-band learned zero point and
-    a low-order multiplicative correction to the filter curve.
+    One value per band in the catalog's native space (flux, AB magnitude, or
+    Vega magnitude), diagonal errors, per-band learned zero point and a
+    low-order multiplicative correction to the filter curve.
 ``parallax.py``
     Gaia parallax, ``varpi = parallax_zp + 1/r`` (mas for r in kpc).
 ``gaia_xp.py``
-    *Placeholder.*  The intended route is: predict the 55 + 55 Hermite
-    coefficients from the spectrum through the GaiaXPy basis functions, and use
-    the full coefficient covariance from the archive.  GaiaXPy
-    (``astroquery``-independent, ``pip install gaiaxpy``) samples the basis and
-    propagates the covariance to wavelength space, which is the cleanest way to
-    turn a predicted spectrum into a predicted coefficient vector.
+    *Placeholder.*  The intended route is: project ``spectrum.ln_f`` onto the
+    55 + 55 Hermite coefficients through the GaiaXPy basis functions, and use
+    the full coefficient covariance from the archive.
 ``euclid.py``
-    *Placeholder.*  Predict the NISP spectrum on its native wavelength grid and
-    use the per-pixel covariance from the archive.
+    *Placeholder.*  Resample ``spectrum.ln_f`` onto the NISP pixel grid and use
+    the per-pixel covariance from the archive.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
-
-import numpy as np
-
-
-@runtime_checkable
-class Observable(Protocol):
-    name: str
-
-    def predict(self, gp, latent, data) -> np.ndarray:  # pragma: no cover - protocol
-        ...
-
-    def residual(self, gp, latent, data) -> np.ndarray:  # pragma: no cover
-        ...
+from typing import Any
 
 
 @dataclass
-class Residual:
-    """A whitened residual stacked with the Jacobian that produced it."""
+class Spectrum:
+    """The underlying spectrum, evaluated once per star per iteration.
 
-    r: np.ndarray
-    jac: np.ndarray
-    names: tuple[str, ...] = ()
+    Attributes
+    ----------
+    ln_f
+        Log flux density on ``lam``, in ``1e-18 W m^-2 nm^-1``.
+    lam
+        The model wavelength grid (Angstrom), shared by every observable.
+    latent
+        ``(theta_0, theta_1, theta_2, theta_3, ln r, ln E, xi)``.
+    gp
+        The global parameters (network, extinction curve, per-band calibration,
+        parallax zero point).
+    """
 
-    def __post_init__(self):
-        self.r = np.asarray(self.r)
-        self.jac = np.asarray(self.jac)
+    ln_f: Any
+    lam: Any
+    latent: Any
+    gp: Any
+

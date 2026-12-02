@@ -51,6 +51,27 @@ AB_MAG_CONST = -2.5 * np.log10(
     FLUX_UNIT_ERG_S_CM2_AA / (C_ANGSTROM_PER_S * AB_ZERO_JY * JY_IN_CGS)
 )
 
+#: Photometric observations are stored as AB flux densities in nanomaggies:
+#: ``m_AB = 22.5 - 2.5 log10(f / nJy)``.  Nanomaggies are the natural unit for
+#: surveys that publish fluxes (unWISE, SDSS), and they are additive, so a
+#: non-detection remains a finite, possibly negative, measurement.
+NANOMAGGIE_ZP = 22.5
+NANOMAGGIE_CGS = AB_ZERO_JY * JY_IN_CGS * 1.0e-9  # erg s^-1 cm^-2 Hz^-1
+
+
+def flux_to_ab_magnitude(flux_nmgy):
+    """AB magnitude of a flux density in nanomaggies (JAX-compatible)."""
+    import jax.numpy as jnp
+
+    return NANOMAGGIE_ZP - 2.5 * jnp.log10(flux_nmgy)
+
+
+def ab_magnitude_to_flux(mag_ab):
+    """Flux density in nanomaggies from an AB magnitude (JAX-compatible)."""
+    import jax.numpy as jnp
+
+    return 10.0 ** ((NANOMAGGIE_ZP - mag_ab) / 2.5)
+
 
 def ab_magnitude(ln_f, lam_angstrom):
     """AB magnitude of a flux density ``exp(ln_f)`` at wavelength ``lam``."""
@@ -115,6 +136,8 @@ class BandSet:
     transmission: np.ndarray   # (n_band, n_wave)
     pivot: np.ndarray          # (n_band,)
     width: np.ndarray          # (n_band,) characteristic width, for x
+    space: np.ndarray          # (n_band,) 0 flux, 1 AB mag, 2 Vega mag
+    ab_offset: np.ndarray      # (n_band,) AB - Vega (used only for space 2)
     names: Tuple[str, ...]
     surveys: Tuple[str, ...]
 
@@ -137,11 +160,8 @@ class BandSet:
         return t, pivot
 
     # ------------------------------------------------------------------
-    def predicted_magnitudes(self, ln_f, shape_a, shape_c, zeropoint):
-        """Predicted AB magnitudes, shape ``(n_band,)``.
-
-        ``ln_f`` is the log flux density on ``self.lam`` in the model units.
-        """
+    def _band_integral(self, ln_f, shape_a, shape_c):
+        """Log of the band-averaged ``f_lambda`` (model units) and the pivot."""
         import jax.numpy as jnp
 
         from jax.scipy.special import logsumexp
@@ -150,12 +170,43 @@ class BandSet:
         weight = t * self.lam[None, :] * self.dlam[None, :]
 
         # logsumexp keeps the band integral stable when the spectrum spans many
-        # orders of magnitude, which it does between 3000 A and 25 um.
+        # orders of magnitude, which it does between 3000 A and 5.5 um.
         ln_weight = jnp.log(jnp.maximum(weight, 1e-300))
         ln_num = logsumexp(ln_f[None, :] + ln_weight, axis=1)
         ln_den = jnp.log(jnp.sum(weight, axis=1))
-        ln_f_band = ln_num - ln_den
+        return ln_num - ln_den, pivot
 
+    # ------------------------------------------------------------------
+    def predicted_fluxes(self, ln_f, shape_a, shape_c, zeropoint):
+        """Predicted AB flux densities in **nanomaggies**, shape ``(n_band,)``.
+
+        Used for bands whose catalog reports fluxes; a flux is well defined at
+        zero and below, so non-detections remain valid measurements.
+
+        ``zeropoint`` is still in magnitudes (an offset against the AB system),
+        so it enters as the multiplicative factor ``10**(-0.4 z_b)``.
+        """
+        import jax.numpy as jnp
+
+        ln_f_band, pivot = self._band_integral(ln_f, shape_a, shape_c)
+        ln_f_nmgy = (
+            ln_f_band
+            + 2.0 * jnp.log(pivot)
+            + jnp.log(FLUX_UNIT_ERG_S_CM2_AA)
+            - jnp.log(C_ANGSTROM_PER_S)
+            - jnp.log(NANOMAGGIE_CGS)
+        )
+        return jnp.exp(ln_f_nmgy) * 10.0 ** (-0.4 * zeropoint)
+
+    # ------------------------------------------------------------------
+    def predicted_magnitudes(self, ln_f, shape_a, shape_c, zeropoint):
+        """Predicted AB magnitudes, shape ``(n_band,)``.
+
+        ``zeropoint`` is the learned offset against the AB system.
+        """
+        import jax.numpy as jnp
+
+        ln_f_band, pivot = self._band_integral(ln_f, shape_a, shape_c)
         mag = -2.5 / jnp.log(10.0) * (
             ln_f_band
             + 2.0 * jnp.log(pivot)
@@ -172,6 +223,8 @@ class BandSet:
             "transmission": self.transmission,
             "pivot": self.pivot,
             "width": self.width,
+            "space": self.space,
+            "ab_offset": self.ab_offset,
             "names": list(self.names),
             "surveys": list(self.surveys),
         }
@@ -190,7 +243,7 @@ def characteristic_width(grid: WavelengthGrid, trans: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 def build_band_set(
     grid: WavelengthGrid,
-    bands: Sequence[Tuple[str, str, str]],
+    bands: Sequence[tuple],
     path: Path = FILTERS_PATH,
     force: bool = False,
 ) -> BandSet:
@@ -199,8 +252,9 @@ def build_band_set(
     Parameters
     ----------
     bands
-        ``(survey_key, band_name, svo_id)`` triples, in the fixed order that
-        defines the band index everywhere on disk.
+        ``(survey_key, band_name, svo_id, space, ab_offset)`` tuples in the
+        fixed order that defines the band index everywhere on disk.  Three-tuples
+        are accepted and default to AB magnitudes.
     """
     path = Path(path)
     if path.exists() and not force:
@@ -208,7 +262,11 @@ def build_band_set(
 
     transmission = np.zeros((len(bands), len(grid)))
     names, surveys, pivots, widths = [], [], [], []
-    for i, (survey, name, svo_id) in enumerate(bands):
+    spaces, ab_offsets = [], []
+    for i, entry in enumerate(bands):
+        survey, name, svo_id = entry[:3]
+        space = entry[3] if len(entry) > 3 else 1
+        ab_offset = entry[4] if len(entry) > 4 else 0.0
         wave, trans = download_transmission(svo_id)
         assert np.all(np.diff(wave) > 0)
         resp = resample_onto_grid(grid, wave, trans)
@@ -219,6 +277,8 @@ def build_band_set(
         surveys.append(survey)
         pivots.append(pivot_wavelength(grid.lam, resp))
         widths.append(characteristic_width(grid, resp))
+        spaces.append(int(space))
+        ab_offsets.append(float(ab_offset))
         log.info("filter %-28s pivot=%7.1f A", svo_id, pivots[-1])
 
     bank = BandSet(
@@ -227,6 +287,8 @@ def build_band_set(
         transmission=transmission,
         pivot=np.array(pivots),
         width=np.array(widths),
+        space=np.array(spaces, dtype=np.int32),
+        ab_offset=np.array(ab_offsets, dtype=np.float32),
         names=tuple(names),
         surveys=tuple(surveys),
     )
@@ -250,6 +312,10 @@ def load_band_set(path: Path = FILTERS_PATH) -> BandSet:
         transmission=np.asarray(data["transmission"], dtype=float),
         pivot=np.asarray(data["pivot"], dtype=float),
         width=np.asarray(data["width"], dtype=float),
+        space=np.asarray(data.get("space", np.ones(len(data["names"]))), dtype=np.int32),
+        ab_offset=np.asarray(
+            data.get("ab_offset", np.zeros(len(data["names"]))), dtype=np.float32
+        ),
         names=tuple(str(x) for x in data["names"]),
         surveys=tuple(str(x) for x in data["surveys"]),
     )

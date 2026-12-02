@@ -51,7 +51,9 @@ provider.
 
 * `https://irsa.ipac.caltech.edu/TAP`, table `unwise_2019`
   (Schlafly, Meisner & Green 2019).
-* **Not AllWISE.**  Fluxes are nanomaggies (AB): `m = 22.5 - 2.5 log10(flux)`.
+* **Not AllWISE.**  Fluxes are nanomaggies (AB), and they stay in flux space:
+  the likelihood for W1/W2 is Gaussian in flux, so non-detections (flux <= 0)
+  remain valid measurements.
 * `primary` is a reserved word in IRSA's ADQL parser: selecting
   `t.primary AS primary` fails with `Invalid or unsupported ADQL query string`.
   The `qf_*`, `nm_*` and `fracflux_*` flags are used instead.

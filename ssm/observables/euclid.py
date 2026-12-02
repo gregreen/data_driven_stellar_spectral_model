@@ -22,7 +22,8 @@ What to add
 -----------
 1. ``ssm/surveys/euclid.py``: download the spectra and their errors for the
    training block.
-2. A resampling operator from the model grid to the NISP pixel grid.
+2. A resampling operator from ``spectrum.lam`` to the NISP pixel grid, applied
+   to ``spectrum.ln_f`` (the observable must not re-evaluate the model).
 3. One learned zero point per grism.
 """
 

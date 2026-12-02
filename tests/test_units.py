@@ -29,7 +29,7 @@ def test_flat_spectrum_ab_magnitude():
     assert abs(mag) < 1e-4
 
 
-def test_extinction_normalised_at_reference():
+def test_extinction_normalized_at_reference():
     grid = WavelengthGrid.logspace(3000.0, 55000.0, 200.0)
     ln_r0 = initial_ln_r0(grid)
     assert abs(np.interp(5500.0, grid.lam, ln_r0)) < 1e-4
@@ -46,7 +46,7 @@ def test_ccm89_positive_and_reddening():
 
 def test_band_order_is_frozen_and_unique():
     bands = registry.all_bands()
-    names = [f"{survey}_{name}" for survey, name, _ in bands]
+    names = [f"{survey}_{name}" for survey, name, *_ in bands]
     assert len(names) == len(set(names))
     assert names[0] == "sdss_u"
     assert names[-1] == "gaia_RP"
@@ -71,6 +71,8 @@ def test_model_forward_shapes():
         transmission=transmission,
         pivot=np.array([5000.0, 7500.0]),
         width=np.array([1000.0, 1500.0]),
+        space=np.ones(n_band, dtype=np.int32),
+        ab_offset=np.zeros(n_band),
         names=("a", "b"),
         surveys=("x", "x"),
     )

@@ -5,22 +5,21 @@ A star's latent vector is
     u = (theta_0..theta_3, ln r, ln E, xi)
 
 and its negative log posterior (up to constants) is the objective the solver
-minimises.  Every observable contributes a whitened residual; the Gaussian prior
+minimizes.  Every observable contributes a whitened residual; the Gaussian prior
 on theta contributes four more rows; ``xi`` contributes one.  Stacking them
 gives ``r(u)`` and ``J = dr/du``, and the Gauss-Newton step solves
 
-    (J^T J + ridge) delta = J^T r,      u <- u + step * delta
+    (J^T J + ridge) delta = -J^T r,     u <- u + step * delta
 
 clipped to a trust region.  The Jacobian is obtained with ``jax.jacfwd`` -- no
 derivative is written by hand, so a new observable automatically enters the
 solve.
 
-``ln E`` carries a log-normal prior, ``ln E ~ N(ln 0.1, 0.8^2)``.  A flat
-prior on ``E >= 0`` would look harmless, but its Jacobian contributes ``-ln E``
-to ``-ln p``, whose constant gradient (-1) has no restoring force: for any star
-the model cannot fit, ``E`` inflates without bound and drags the global
-extinction curve with it.  The log-normal bounds ``E`` while allowing three
-decades either way.
+``E`` has **no prior**: the model maximizes the joint likelihood, so each
+star's extinction is fixed by its data (multi-band photometry plus parallax).
+A future version may add a prior from a 3-D dust map (e.g. Bayestar19) and
+CSFD; that is the natural way to constrain stars whose own data leave the
+$E$--distance direction poorly determined.
 """
 
 from __future__ import annotations
@@ -30,18 +29,29 @@ import jax.numpy as jnp
 
 from .model import latent_ln_f
 from .observables import parallax, photometry
+from .observables.base import Spectrum
+
+
+def evaluate_spectrum(gp, u, cfg, lam) -> Spectrum:
+    """Evaluate the underlying spectrum **once** for one star.
+
+    Every observable reads this object; none of them may call
+    ``latent_ln_f`` itself (see ``observables/base.py``).
+    """
+    return Spectrum(
+        ln_f=latent_ln_f(gp, u, cfg, lam), lam=lam, latent=u, gp=gp
+    )
 
 
 def star_residual(gp, u, obs, cfg, bandset):
     """Whitened residual vector for one star.
 
-    Layout: ``[n_band photometry, 1 parallax, 4 theta prior, 1 xi prior,
-    (1 E prior)]``.
+    Layout: ``[n_band photometry, 1 parallax, 4 theta prior, 1 xi prior]``.
     """
-    ln_f = latent_ln_f(gp, u, cfg, bandset.lam)
+    spectrum = evaluate_spectrum(gp, u, cfg, bandset.lam)
 
-    r_phot = photometry.residual(gp, ln_f, obs, bandset)
-    r_par = parallax.residual(gp, u, obs)
+    r_phot = photometry.residual(spectrum, obs, bandset)
+    r_par = parallax.residual(spectrum, obs)
 
     # Gaussian prior on theta, whitened by the lower Cholesky factor of the
     # precision: |L^T (theta - m)|^2 = (theta - m)^T P (theta - m).
@@ -49,9 +59,8 @@ def star_residual(gp, u, obs, cfg, bandset):
     r_theta = chol.T @ (u[:4] - obs["prior_mean"])
 
     r_xi = (u[6] / cfg.xi_scale)[None]
-    r_e = ((u[5] - cfg.e_prior_ln_mean) / cfg.e_prior_ln_sigma)[None]
 
-    return jnp.concatenate([r_phot, r_par[None], r_theta, r_xi, r_e])
+    return jnp.concatenate([r_phot, r_par[None], r_theta, r_xi])
 
 
 def residual_and_jacobian(gp, u, obs, cfg, bandset):
@@ -80,8 +89,9 @@ def gn_step(gp, u, obs, cfg, bandset):
     delta = jnp.clip(delta, -cfg.gn_trust, cfg.gn_trust)
 
     u_new = u + cfg.gn_step * delta
-    # Keep the two log-parameters in a sane range; these bounds are physics,
-    # not tuning: r in [1e-5, 1e3] kpc, E in [1e-6, 20].
+    # Numerical guards on the log-parameters (not priors): r in [1e-5, 1e3] kpc
+    # and E in [1e-6, 20] nepers.  With no prior on E, these only stop a star
+    # whose data do not constrain it from running to an infinite value.
     u_new = u_new.at[4].set(jnp.clip(u_new[4], -11.5, 6.9))
     u_new = u_new.at[5].set(jnp.clip(u_new[5], -13.8, 3.0))
     return u_new

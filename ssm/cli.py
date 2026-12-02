@@ -71,6 +71,7 @@ def cmd_prepare(args):
         block_size=args.block_size,
         max_blocks=args.max_blocks,
         force=args.force,
+        make_plots=not args.no_plots,
     )
 
 
@@ -78,7 +79,10 @@ def cmd_prepare_all(args):
     from .prepare import prepare_all
 
     prepare_all(
-        block_size=args.block_size, max_blocks=args.max_blocks, force=args.force
+        block_size=args.block_size,
+        max_blocks=args.max_blocks,
+        force=args.force,
+        make_plots=not args.no_plots,
     )
 
 
@@ -202,7 +206,7 @@ def cmd_info(args):
                 n = ""
         print(f"    {spec.key:<12s} {spec.tap_url:<38s} {'ready' if path.exists() else 'not prepared'}{n}")
     print("  bands:")
-    for i, (survey, name, svo) in enumerate(registry.all_bands()):
+    for i, (survey, name, svo, *_) in enumerate(registry.all_bands()):
         print(f"    {i:2d}  {survey}/{name:<4s} {svo}")
 
 
@@ -252,12 +256,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--block-size", type=int, default=500)
     sp.add_argument("--max-blocks", type=int, default=None)
     sp.add_argument("--force", action="store_true")
+    sp.add_argument("--no-plots", action="store_true", help="skip the overview figure")
     sp.set_defaults(func=cmd_prepare)
 
     sp = sub.add_parser("prepare-all", help="every registered survey")
     sp.add_argument("--block-size", type=int, default=500)
     sp.add_argument("--max-blocks", type=int, default=None)
     sp.add_argument("--force", action="store_true")
+    sp.add_argument("--no-plots", action="store_true", help="skip the overview figures")
     sp.set_defaults(func=cmd_prepare_all)
 
     sp = sub.add_parser("build-observations", help="joint observation table")

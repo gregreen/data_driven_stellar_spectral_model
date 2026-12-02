@@ -6,8 +6,9 @@ whole spectrum at once, which keeps the Jacobian with respect to theta cheap and
 makes the model a function of stellar type alone, exactly as in the previous
 papers.
 
-The output bias is initialised to a 5000 K blackbody at 1 kpc so that the first
-forward pass is already within a few magnitudes of the data.
+The network's output is a residual on a blackbody at the star's own effective
+temperature, so its output bias starts at zero and the first forward pass is
+already close to the data.
 """
 
 from __future__ import annotations
@@ -40,7 +41,8 @@ def _activation(name: str):
 def planck_ln_f_lambda(wave_angstrom: np.ndarray, teff: float = 5000.0) -> np.ndarray:
     """Blackbody flux density of a solar-radius star at 1 kpc, in model units.
 
-    Used only to initialise the network's output bias.
+    Numpy version of the analytic baseline; the model itself uses
+    :func:`planck_ln_f_lambda_jax`.
     """
     wave = np.asarray(wave_angstrom, dtype=float)
     wave_cm = wave * 1e-8
@@ -60,7 +62,7 @@ def init_network(
     n_blocks: int,
     out_bias: np.ndarray,
 ) -> dict:
-    """Initialise the residual MLP as a nested dict of arrays (a JAX pytree)."""
+    """Initialize the residual MLP as a nested dict of arrays (a JAX pytree)."""
     keys = jax.random.split(key, 2 + 2 * n_blocks)
 
     def dense(k, fan_in, fan_out):
@@ -87,7 +89,7 @@ def init_network(
 
 
 def forward(params: dict, x, activation: str = "gelu"):
-    """Map standardised theta, shape ``(..., 4)``, to ``ln F``, shape ``(..., n_wave)``."""
+    """Map standardized theta, shape ``(..., 4)``, to ``ln F``, shape ``(..., n_wave)``."""
     act = _activation(activation)
     h = act(x @ params["embed"]["w"] + params["embed"]["b"])
     for block in params["blocks"]:
@@ -109,7 +111,7 @@ def planck_ln_f_lambda_jax(wave_angstrom, teff):
     return jnp.log(f_lambda / FLUX_UNIT_ERG_S_CM2_AA)
 
 
-def standardise_theta(theta, mean, scale):
+def standardize_theta(theta, mean, scale):
     return (theta - jnp.asarray(mean)) / jnp.asarray(scale)
 
 

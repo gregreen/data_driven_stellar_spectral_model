@@ -8,8 +8,11 @@ and, optionally, two small functions:
     ADQL, or that are clearer in Python).
 ``to_band_values(raw, spec)``
     The default implementation in this module is almost always enough: it reads
-    magnitudes (Vega or AB) or nanomaggie fluxes and returns ``{band: (mag,
-    sigma)}`` on the AB system.
+    magnitudes (Vega or AB) or nanomaggie fluxes and returns ``{band: (value,
+    sigma)}`` **in the catalog's native space**.  Nothing is converted: a
+    flux catalog stays in flux, an AB-magnitude catalog stays in AB, a Vega
+    catalog stays in Vega.  The model predicts in the same space, so each band's
+    likelihood is Gaussian in the quantity the catalog actually measured.
 
 Everything else -- the ADQL, the block upload, the crossmatch, the HDF5 layout --
 is generic and lives in ``ssm/prepare.py``.  Adding a survey therefore means
@@ -27,6 +30,21 @@ import numpy as np
 NANOMAGGIE_ZP = 22.5
 #: 2.5 / ln(10), for converting flux S/N to magnitude sigma.
 MAG_FROM_FLUX_RATIO = 2.5 / np.log(10.0)
+
+#: The space in which a band's likelihood is evaluated.
+SPACE_FLUX = 0
+SPACE_AB = 1
+SPACE_VEGA = 2
+SPACE_NAMES = {SPACE_FLUX: "flux", SPACE_AB: "AB mag", SPACE_VEGA: "Vega mag"}
+
+
+def band_space(band: "BandSpec") -> int:
+    """The native space of a band, from how its columns are declared."""
+    if band.nanomaggie:
+        return SPACE_FLUX
+    if band.ab_offset != 0.0:
+        return SPACE_VEGA
+    return SPACE_AB
 
 
 @dataclass(frozen=True)
@@ -83,29 +101,30 @@ class SurveySpec:
 
 
 def to_band_values(raw, spec: SurveySpec) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
-    """Convert a raw survey table to ``{band: (AB magnitude, sigma)}``.
+    """Extract ``{band: (value, sigma)}`` in each catalog's **native** space.
 
-    Rows where the conversion is undefined (non-positive flux, missing column)
-    come back as ``nan`` and are removed by the driver.
+    No conversion happens here.  A ``nanomaggie`` band returns the flux and its
+    uncertainty; a magnitude band returns the magnitude as reported (Vega for a
+    band with ``ab_offset != 0``, AB otherwise) and its uncertainty.  The
+    observable predicts in the same space (see ``registry.all_bands``).
+
+    Rows with a missing or non-positive uncertainty come back as ``nan`` and
+    are removed by the driver.  Fluxes may be zero or negative: a
+    non-detection is a measurement.
     """
     out: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
     for band in spec.bands:
         if band.nanomaggie:
-            flux = np.asarray(raw[band.flux_col], dtype=float)
-            dflux = np.asarray(raw[band.flux_err_col], dtype=float)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                mag = NANOMAGGIE_ZP - 2.5 * np.log10(flux)
-                err = MAG_FROM_FLUX_RATIO * dflux / flux
-            bad = ~np.isfinite(flux) | (flux <= 0.0)
-            mag = np.where(bad, np.nan, mag)
-            err = np.where(bad, np.nan, err)
+            value = np.asarray(raw[band.flux_col], dtype=float)
+            sigma = np.asarray(raw[band.flux_err_col], dtype=float)
         else:
-            mag = np.asarray(raw[band.mag_col], dtype=float) + band.ab_offset
-            err = np.asarray(raw[band.err_col], dtype=float)
-            bad = ~np.isfinite(mag) | ~np.isfinite(err) | (err <= 0.0)
-            mag = np.where(bad, np.nan, mag)
-            err = np.where(bad, np.nan, err)
-        out[band.name] = (mag, err)
+            value = np.asarray(raw[band.mag_col], dtype=float)
+            sigma = np.asarray(raw[band.err_col], dtype=float)
+        bad = ~np.isfinite(value) | ~np.isfinite(sigma) | (sigma <= 0.0)
+        out[band.name] = (
+            np.where(bad, np.nan, value),
+            np.where(bad, np.nan, sigma),
+        )
     return out
 
 

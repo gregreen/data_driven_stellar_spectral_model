@@ -57,6 +57,11 @@ def raw_dir(key: str) -> Path:
     return RAW_DIR / key
 
 
+def diagnostic_dir(key: str) -> Path:
+    """``plots/<key>/`` -- the per-survey diagnostic figures."""
+    return PLOT_DIR / key
+
+
 # ---------------------------------------------------------------------------
 # Stellar parameters -- the order is frozen
 # ---------------------------------------------------------------------------
@@ -75,10 +80,12 @@ N_PARAMS = len(PARAM_NAMES)
 #: uncertainty from claiming infinite weight in the prior.
 ERROR_FLOORS = np.array([0.01, 0.01, 0.04, 0.02], dtype="f8")
 
-#: Photometric error floor, added in quadrature to every band's quoted sigma.
-#: Quoted errors reach 1e-4 mag for bright stars; without a floor a 1 mag
-#: initialization error contributes ~1e4 sigma and the first gradients overflow.
-PHOT_ERROR_FLOOR = 0.01
+#: Photometric error floors, added in quadrature to every band's sigma in its
+#: native space.  The fractional flux floor (0.01) and the magnitude floor
+#: (0.01 mag) are the same size; they stop a very precise measurement from
+#: dominating without touching non-detections (where |flux| is small).
+PHOT_ERROR_FLOOR_FRAC = 0.01
+PHOT_ERROR_FLOOR_MAG = 0.01
 
 #: The per-star latent vector.  The first four entries are theta; the rest are
 #: the parameters of the observation model.
@@ -96,7 +103,7 @@ N_LATENT = len(LATENT_NAMES)
 # ---------------------------------------------------------------------------
 # Units
 # ---------------------------------------------------------------------------
-#: The spectrum is modelled in natural log of flux density, with flux measured
+#: The spectrum is modeled in natural log of flux density, with flux measured
 #: in units of 1e-18 W / (m^2 nm).
 FLUX_UNIT_W_M2_NM = 1.0e-18
 #: The same unit in cgs: 1e-18 W/(m^2 nm) = 1e-16 erg/(s cm^2 Angstrom).
@@ -106,7 +113,7 @@ C_ANGSTROM_PER_S = 2.99792458e18  # speed of light in Angstrom / s
 AB_ZERO_JY = 3631.0  # AB zero point
 JY_IN_CGS = 1.0e-23  # erg / (s cm^2 Hz)
 
-#: Reference wavelength at which the extinction curve is normalised to one.
+#: Reference wavelength at which the extinction curve is normalized to one.
 #: ``E`` is therefore the (natural-log) attenuation at this wavelength.
 EXTINCTION_REF_WAVELENGTH = 5500.0  # Angstrom
 
@@ -117,7 +124,7 @@ EXTINCTION_REF_WAVELENGTH = 5500.0  # Angstrom
 class WavelengthGrid:
     """A log-spaced wavelength grid with bin widths.
 
-    ``lam`` holds the bin centres and ``dlam`` the bin widths; the widths sum to
+    ``lam`` holds the bin centers and ``dlam`` the bin widths; the widths sum to
     ``lam[-1] - lam[0]`` and are used for every integral over wavelength.
     """
 
@@ -170,18 +177,15 @@ class ModelConfig:
     width: int = 64
     n_blocks: int = 2
     activation: str = "gelu"
-    #: Fixed standardisation of the four theta inputs (logg has a large offset).
+    #: Fixed standardization of the four theta inputs (logg has a large offset).
     theta_mean: Tuple[float, float, float, float] = (0.0, 0.0, 4.0, 0.0)
     theta_scale: Tuple[float, float, float, float] = (1.0, 0.5, 0.5, 0.2)
 
     # --- latent priors -----------------------------------------------------
+    #: ``E`` has **no prior**: the model maximizes the joint likelihood, and the
+    #: extinction of each star is determined by its data.  A future version may
+    #: add a prior from a 3-D dust map (e.g. Bayestar19) and CSFD.
     xi_scale: float = 1.0
-    #: Wide log-normal prior on E (nepers at 5500 A).  A flat prior on E has a
-    #: -ln E Jacobian whose gradient (-1) has no restoring force, so E runs
-    #: away for any star the model cannot fit; the log-normal bounds it without
-    #: imposing a meaningful preference on the dusty stars.
-    e_prior_ln_mean: float = -2.302585092994046  # ln(0.1)
-    e_prior_ln_sigma: float = 0.8
 
     # --- Gauss-Newton solver for the per-star parameters --------------------
     n_gn_steps: int = 3

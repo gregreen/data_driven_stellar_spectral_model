@@ -105,7 +105,7 @@ def _fetch_gaia(
 
 
 def _prior_covariance(cov: np.ndarray, measured: np.ndarray) -> np.ndarray:
-    """Symmetrise, add floors, and regularise unmeasured axes."""
+    """Symmetrize, add floors, and regularize unmeasured axes."""
     cov = np.array(cov, dtype=np.float64)
     cov = 0.5 * (cov + np.swapaxes(cov, 1, 2))
     cov += np.diag(ERROR_FLOORS**2)[None, :, :]

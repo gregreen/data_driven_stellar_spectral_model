@@ -13,7 +13,7 @@ about to move, and keeps the 7x7 Jacobian solve outside the tape that
 differentiates the network.
 
 The global loss is the mean negative log posterior over the batch plus
-regularisation:
+regularization:
 
 * an L2 penalty on the network weights (a Gaussian prior),
 * smoothness and a weak pull to CCM89 on ``ln R0``,
@@ -45,8 +45,8 @@ from .network import l2_penalty
 log = logging.getLogger(__name__)
 
 OBS_KEYS = (
-    "mag",
-    "mag_err",
+    "value",
+    "error",
     "mask",
     "parallax",
     "parallax_error",
@@ -135,28 +135,48 @@ def load_global(
 def calibrate_flux_scale(gp: GlobalParams, u_all, obs_all, bandset: BandSet, cfg: ModelConfig, max_stars: int = 4096) -> GlobalParams:
     """Shift the network's output bias so that the initial flux scale matches.
 
-    The blackbody initialisation is a guess; the data pin the absolute flux.  A
-    single weighted mean of ``mag_obs - mag_pred`` over all observed bands gives
-    the best constant offset (the per-band zero points and the per-star
-    distances absorb the rest).
+    The blackbody initialization is a guess; the data pin the absolute flux.  We
+    put every band into AB magnitude space for this one calibration step (a
+    magnitude offset is a flux scale), take the inverse-variance weighted mean
+    of ``m_obs - m_pred``, and add the corresponding constant to the network's
+    output bias.  The per-band zero points and the per-star distances absorb the
+    rest.
     """
     import dataclasses
 
+    from .filters import NANOMAGGIE_ZP
     from .model import latent_ln_f
-    from .observables.photometry import predicted_magnitudes
+    from .surveys.base import SPACE_FLUX, SPACE_VEGA
 
     n = min(len(u_all), max_stars)
     u = u_all[:n]
     ln_f = jax.vmap(lambda uu: latent_ln_f(gp, uu, cfg, bandset.lam))(u)
     m_pred = jax.vmap(
-        lambda f: predicted_magnitudes(gp, f, bandset)
+        lambda f: bandset.predicted_magnitudes(f, gp.shape_a, gp.shape_c, gp.zp)
     )(ln_f)
 
-    mag = obs_all["mag"][:n]
-    err = obs_all["mag_err"][:n]
+    value = obs_all["value"][:n]
+    sigma = obs_all["error"][:n]
     mask = obs_all["mask"][:n]
-    weight = jnp.where(mask, 1.0 / err**2, 0.0)
-    delta = jnp.where(mask, mag - m_pred, 0.0)
+    space = jnp.asarray(bandset.space)[None, :]
+    ab_offset = jnp.asarray(bandset.ab_offset)[None, :]
+    mag_ratio = 2.5 / jnp.log(10.0)
+
+    positive = value > 0.0
+    safe_value = jnp.where(positive, value, 1.0)
+    m_obs = jnp.where(
+        space == SPACE_FLUX,
+        NANOMAGGIE_ZP - 2.5 * jnp.log10(safe_value),
+        jnp.where(space == SPACE_VEGA, value + ab_offset, value),
+    )
+    sigma_m = jnp.where(
+        space == SPACE_FLUX,
+        mag_ratio * sigma / jnp.maximum(safe_value, 1e-30),
+        sigma,
+    )
+    valid = mask & jnp.where(space == SPACE_FLUX, positive, True)
+    weight = jnp.where(valid, 1.0 / sigma_m**2, 0.0)
+    delta = jnp.where(valid, m_obs - m_pred, 0.0)
     offset = jnp.sum(weight * delta) / jnp.maximum(jnp.sum(weight), 1e-30)
     shift = -offset * jnp.log(10.0) / 2.5
     log.info("initial flux-scale correction: %.2f mag", float(offset))

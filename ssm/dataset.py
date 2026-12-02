@@ -1,9 +1,14 @@
 """Assemble every prepared survey into one joint observation table.
 
 The output, ``data/observations.h5``, is deliberately a *dense* array of shape
-``(n_star, n_band)`` for magnitude, sigma and a boolean mask.  With a handful of
+``(n_star, n_band)`` for value, sigma and a boolean mask.  With a handful of
 surveys that is a few tens of megabytes and it makes the batched forward pass a
 single gather; a ragged layout can come later if the band count grows.
+
+Values stay in the catalog's native space: flux (nanomaggies) for a survey that
+reports fluxes, AB magnitudes for an AB catalog, Vega magnitudes for a Vega
+catalog.  ``obs/space`` records which, and the likelihood is Gaussian in that
+space.
 
 It also materialises the Gaussian prior on theta as a whitening matrix
 (``prior_chol``, lower Cholesky of the precision), which is what the
@@ -23,11 +28,13 @@ from . import io, registry
 from .config import (
     N_PARAMS,
     OBSERVATIONS_PATH,
-    PHOT_ERROR_FLOOR,
+    PHOT_ERROR_FLOOR_FRAC,
+    PHOT_ERROR_FLOOR_MAG,
     PRIORS_PATH,
     survey_path,
 )
 from .priors import load_priors
+from .surveys.base import SPACE_FLUX
 
 log = logging.getLogger(__name__)
 
@@ -69,33 +76,45 @@ def build_observations(
     priors = load_priors(priors_path or PRIORS_PATH)
     bands = registry.all_bands()
     index = registry.band_index()
+    space_of = {(survey, name): space for survey, name, _, space, _ in bands}
     n_star = len(priors["source_id"])
     n_band = len(bands)
 
-    mag = np.zeros((n_star, n_band), dtype=np.float32)
-    err = np.ones((n_star, n_band), dtype=np.float32)
+    value = np.zeros((n_star, n_band), dtype=np.float32)
+    error = np.ones((n_star, n_band), dtype=np.float32)
     mask = np.zeros((n_star, n_band), dtype=bool)
 
-    def fill(survey: str, band: str, star_index, m, e):
+    def fill(survey: str, band: str, star_index, v, e, space: int):
         j = index[(survey, band)]
         star_index = np.asarray(star_index, dtype=np.int64)
-        m = np.asarray(m, dtype=np.float64)
+        v = np.asarray(v, dtype=np.float64)
         e = np.asarray(e, dtype=np.float64)
-        good = np.isfinite(m) & np.isfinite(e) & (e > 0)
+        good = np.isfinite(v) & np.isfinite(e) & (e > 0)
         if not np.any(good):
             return 0
         si = star_index[good]
-        mag[si, j] = m[good]
-        err[si, j] = np.hypot(e[good], PHOT_ERROR_FLOOR)
+        value[si, j] = v[good]
+        # A fractional floor in flux is the same as a floor in magnitudes.
+        if space == SPACE_FLUX:
+            floor = PHOT_ERROR_FLOOR_FRAC * np.abs(v[good])
+        else:
+            floor = PHOT_ERROR_FLOOR_MAG
+        error[si, j] = np.hypot(e[good], floor)
         mask[si, j] = True
         return int(good.sum())
 
     counts = {}
     # --- Gaia integrated photometry, straight from the prior table ---------
+    # Gaia reports magnitudes; keep them in magnitude space.
     for band, (mag_col, err_col) in GAIA_FIELDS.items():
         if mag_col in priors:
             counts[f"gaia_{band}"] = fill(
-                "gaia", band, np.arange(n_star), priors[mag_col], priors[err_col]
+                "gaia",
+                band,
+                np.arange(n_star),
+                priors[mag_col],
+                priors[err_col],
+                space=1,
             )
 
     # --- each prepared survey ---------------------------------------------
@@ -107,11 +126,16 @@ def build_observations(
         table = io.read_h5(path)
         table.pop("__attrs__", None)
         for band in spec.bands:
-            mkey, ekey = f"mag_{band.name}", f"err_{band.name}"
-            if mkey not in table:
+            vkey, ekey = f"value_{band.name}", f"error_{band.name}"
+            if vkey not in table:
                 continue
             counts[f"{spec.key}_{band.name}"] = fill(
-                spec.key, band.name, table["star_index"], table[mkey], table[ekey]
+                spec.key,
+                band.name,
+                table["star_index"],
+                table[vkey],
+                table[ekey],
+                space=space_of[(spec.key, band.name)],
             )
 
     prior_cov = np.asarray(priors["cov_x"], dtype=np.float64)
@@ -142,14 +166,18 @@ def build_observations(
             "params_source": np.asarray(priors["params_source"], dtype=np.int64),
         },
         "obs": {
-            "mag": mag,
-            "mag_err": err,
+            "value": value,
+            "error": error,
             "mask": mask,
         },
         "bands": {
-            "survey": [survey for survey, _, _ in bands],
-            "name": [name for _, name, _ in bands],
-            "svo_id": [svo for _, _, svo in bands],
+            "survey": [survey for survey, *_ in bands],
+            "name": [name for _, name, *_ in bands],
+            "svo_id": [svo for _, _, svo, *_ in bands],
+            "space": np.array([space for *_, space, _ in bands], dtype=np.int32),
+            "ab_offset": np.array(
+                [ab for *_, ab in bands], dtype=np.float32
+            ),
             "pivot": np.full(n_band, np.nan, dtype=np.float32),
         },
     }
@@ -202,9 +230,11 @@ def load_observations(path: Path = OBSERVATIONS_PATH) -> dict:
         "parallax": star["parallax"],
         "parallax_error": star["parallax_error"],
         "use_parallax": star["use_parallax"],
-        "mag": obs["mag"],
-        "mag_err": obs["mag_err"],
+        "value": obs["value"],
+        "error": obs["error"],
         "mask": obs["mask"],
+        "space": data["bands"]["space"],
+        "ab_offset": data["bands"]["ab_offset"],
         "band_names": tuple(
             f"{s}_{n}" for s, n in zip(data["bands"]["survey"], data["bands"]["name"])
         ),

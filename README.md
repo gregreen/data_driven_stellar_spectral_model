@@ -28,12 +28,12 @@ $$
   vector and emits one number per model wavelength.
 * $r$ is the distance in kpc, so a parallax of 1 mas is $\ln r = 0$.
 * $E$ is a scalar extinction amount in *nepers* at the reference wavelength
-  (5500 Å); $R$ is normalised to $R(5500\,\text{\AA}) = 1$, so $E$ and the
+  (5500 Å); $R$ is normalized to $R(5500\,\text{\AA}) = 1$, so $E$ and the
   overall scale of $R_0$ cannot trade off against each other.  $E$ is similar in
   spirit to $E(B-V)$ but is not the same quantity: it is a natural-log
   attenuation, not a magnitude difference.
 * $\xi$ controls the *shape* of the extinction curve within a one-parameter
-  family, as in Zhang & Green (2025, *Science*).  $\Delta\ln R$ is initialised to
+  family, as in Zhang & Green (2025, *Science*).  $\Delta\ln R$ is initialized to
   a smooth tilt rather than to zero so that $\xi$ has a gradient from step one.
 
 Each star also carries the Gaia parallax as an observable, predicted as
@@ -46,7 +46,7 @@ This project continues a series:
 
 1. **Green et al. (2021), "Data-Driven Stellar Models"** — learned absolute
    magnitudes and a reddening vector from photometry, with a neural network for
-   the stellar model and a strongly regularised extinction vector.
+   the stellar model and a strongly regularized extinction vector.
 2. **Zhang, Green & Rix (2023), "Parameters of 220 million stars from Gaia
    BP/RP spectra"** — the same idea applied to XP spectra, with a full
    coefficient covariance and latent per-star parameters.
@@ -56,7 +56,7 @@ This project continues a series:
 
 What is new here:
 
-* **The spectrum is modelled once, at higher resolution, and every survey is a
+* **The spectrum is modeled once, at higher resolution, and every survey is a
   projection of it.**  The previous papers baked the observable grid into the
   model output (61 XP wavelengths plus five photometric bands).  Here the
   network emits the underlying spectrum, and each survey module integrates it
@@ -88,19 +88,20 @@ ssm/
     unwise.py      unWISE W1/W2 (IRSA TAP)
   prepare.py       the generic download -> crossmatch -> table driver
   filters.py       SVO filter download, band integration, band calibration
-  extinction.py    CCM89 initialisation, R(lambda|xi)
-  network.py       ResNet, blackbody initialisation, pytree helpers
+  extinction.py    CCM89 initialization, R(lambda|xi)
+  network.py       ResNet, blackbody baseline, pytree helpers
   model.py         GlobalParams and the forward model
   latent.py        per-star residual stack and the Gauss-Newton solve
   observables/
-    base.py        the observable contract
-    photometry.py  one magnitude per band
+    base.py        the observable contract (one shared Spectrum)
+    photometry.py  one value per band, in the catalog's native space
     parallax.py    Gaia parallax
     gaia_xp.py     contract + notes (not implemented)
     euclid.py      contract + notes (not implemented)
   dataset.py       joint dense observation table + whitening of the theta prior
   train.py         interlaced Adam / Gauss-Newton loop
-  plots.py         diagnostics
+  diagnostics.py   per-survey overview figure (sky, bands, filters, colors, CMD)
+  plots.py         training-curve plots
   cli.py           `ssm ...`
 data/
   priors/harmonized_catalog.h5   copy of the merge_coordinates output (~1 GB)
@@ -120,7 +121,7 @@ checkpoints:
 
 * `registry.SURVEYS` — the survey index;
 * `registry.all_bands()` — the band index.  The same array index selects the
-  column of `obs/mag` and the filter in `filters.h5`.
+  column of `obs/flux` and the filter in `filters.h5`.
 
 Append, never insert.
 
@@ -188,11 +189,16 @@ For each block of training stars (`registry.SURVEYS`, `--block-size`):
 
 The upload echoes `p.sid`, so the association is already known when the rows
 come back; the client only keeps the **nearest** match per star inside the
-tolerance, applies the survey's quality cuts, and converts to AB magnitudes.
+tolerance, applies the survey's quality cuts, and keeps the photometry in the
+catalog's **native space**: flux for a flux catalog, AB magnitude for an AB
+catalog, Vega magnitude for a Vega catalog.
 
 Output: `data/training/<survey>/<survey>.h5` with
-`star_index, ra, dec, sep_arcsec, mag_<band>, err_<band>` and a sidecar
-`<survey>.json` (counts, query provenance, reference).
+`star_index, ra, dec, sep_arcsec, value_<band>, error_<band>` and a sidecar
+`<survey>.json` (counts, query provenance, reference).  It also writes an
+overview figure to `plots/<survey>/overview.png` — sky distribution/density,
+sources per band, filter profiles, color–color diagrams, and a
+color–absolute-magnitude diagram — which `--no-plots` skips.
 
 ### Stage 3 — `download-filters`
 
@@ -209,8 +215,11 @@ per filter-bank bin.
 * `star/*` — source id, positions, `prior_mean` (4), `prior_cov` (4×4),
   `prior_chol` (4×4 lower Cholesky of the prior precision), parallax and its
   error, a `use_parallax` mask;
-* `obs/mag`, `obs/mag_err`, `obs/mask` — dense `(n_star, n_band)` arrays;
-* `bands/*` — the frozen band order and SVO ids.
+* `obs/value`, `obs/error`, `obs/mask` — dense `(n_star, n_band)` arrays in
+  each band's native space;
+* `bands/*` — the frozen band order, SVO ids, and the native `space`
+  (0 flux, 1 AB, 2 Vega) with the `ab_offset` needed to predict Vega
+  magnitudes.
 
 Gaia G/BP/RP are attached here directly from the prior table (the same GAVO
 query fetched them), so there is no separate Gaia photometry download.
@@ -245,7 +254,9 @@ What the driver guarantees:
 
 * the ADQL is built for you (`prepare.positional_adql` / `gaia_id_adql`);
 * the crossmatch, including the nearest-match rule and the separation cut;
-* AB conversion for magnitudes or nanomaggie fluxes (`surveys.base.to_band_values`);
+* extraction of each band's native observable (`surveys.base.to_band_values`):
+  flux, AB magnitude, or Vega magnitude, with the space recorded in the band
+  metadata;
 * HDF5 output, provenance, and the observation-table join.
 
 What the module must guarantee:
@@ -253,29 +264,48 @@ What the module must guarantee:
 * the band list is in a fixed order and every `svo_id` exists in SVO;
 * `cuts(raw, spec)` returns a boolean mask for quality flags that ADQL cannot
   express;
-* its magnitudes are on the AB system (apply a Vega offset if needed).
+* its magnitudes are tagged correctly (AB, or Vega through
+  `BandSpec.ab_offset`), so the model can predict in the same space.
 
 ## The observable contract
 
-Any observable answers one question: *what is the whitened residual, and what is
-its Jacobian with respect to the seven latent parameters?*
+Any observable answers one question: *given the underlying spectrum, what is
+the whitened residual?*  The spectrum is evaluated **once** per star per
+Gauss-Newton iteration and passed to every observable:
 
 ```python
-def residual(gp, latent, data) -> array  # C^{-1/2} (data - prediction)
+@dataclass
+class Spectrum:
+    ln_f: array      # (n_wave,) model spectrum, evaluated once
+    lam: array       # model wavelength grid
+    latent: array    # (7,) theta, ln r, ln E, xi
+    gp: GlobalParams
+
+def residual(spectrum, data, **static) -> array   # C^{-1/2} (data - prediction)
 ```
 
-The Gauss-Newton solver differentiates `residual` with `jax.jacfwd`; it never
-needs a hand-written derivative.  `ssm/latent.py` stacks the residuals of all
-observables, so a new observable is *one more concatenated block*:
+An observable must **never** call the spectral model itself; it only reads
+`spectrum.ln_f` (and, for the parallax, `spectrum.latent`).  With ~20 bands plus
+XP coefficients and Euclid spectra, recomputing the ResNet per observable would
+multiply the cost of every iteration by the number of observables.
+
+The Gauss-Newton solver differentiates the *stacked* residual with
+`jax.jacfwd`.  Because every observable shares one `spectrum.ln_f`, forward mode
+costs about seven spectrum evaluations per star per iteration (one per latent
+dimension), however many observables there are.  A new observable is *one more
+concatenated block*:
 
 ```python
 r = concat([r_phot, r_parallax, r_theta_prior, r_xi_prior])
 ```
 
+`ssm/latent.py:star_residual` builds the `Spectrum` and stacks the blocks;
+`tests/test_latent.py::test_spectrum_evaluated_once` enforces the contract.
+
 Observables that carry a non-diagonal covariance (Gaia XP, Euclid) return
 `L (data - prediction)` with `L^T L = C^{-1}`.  The placeholders
 `observables/gaia_xp.py` and `observables/euclid.py` describe the intended
-implementation; the XP route is to project the model spectrum onto the 55 + 55
+implementation; the XP route is to project `spectrum.ln_f` onto the 55 + 55
 Hermite coefficients with the GaiaXPy basis functions and to use the archive's
 full coefficient covariance.
 
@@ -297,10 +327,24 @@ $$
 
 The band integral is a weighted sum over the model bins and is evaluated with
 `logsumexp` (the spectrum spans ten orders of magnitude between 3000 Å and
-5.5 µm).  `a` and `c` are zero-centred with narrow priors (0.05 in $\ln T$);
+5.5 µm).  `a` and `c` are zero-centered with narrow priors (0.05 in $\ln T$);
 `z_b` is a magnitude zero point with a 0.02 mag prior.  There is deliberately no
 constant term in the shape correction: it would be exactly degenerate with
 $z_b$.
+
+**Each band's likelihood is evaluated in the space the catalog reports.**
+`BandSet.space` (0 flux, 1 AB magnitude, 2 Vega magnitude) and
+`BandSet.ab_offset` carry the choice:
+
+* flux catalog (unWISE): $r_b = (f_{\mathrm{obs}} - f_b)/\sigma_{f,b}$ with
+  $f_b$ the band-averaged AB flux in nanomaggies;
+* AB catalog (SDSS, Pan-STARRS): $r_b = (m_{\mathrm{obs}} - m_b)/\sigma_m$;
+* Vega catalog (2MASS): $m_b$ is shifted by $AB - \mathrm{Vega}$ first.
+
+A flux is well defined at zero and below, so a non-detection in a flux catalog
+stays in the likelihood instead of being lost to `log10(<= 0)`.  `z_b` is
+always an offset against the AB system, so the learned zero points stay
+comparable across surveys.
 
 ## Training
 
@@ -332,19 +376,16 @@ The prior on $\theta$ enters the residual stack as
 $\|L^\top(\theta - m)\|^2$ with $LL^\top = C_\mathrm{prior}^{-1}$, and `LL^T`
 is precomputed once per star in `dataset.py`.
 
-The prior on $E$ is a log-normal, $\ln E \sim N(\ln 0.1, 0.8^2)$
-(`e_prior_ln_mean`, `e_prior_ln_sigma`); a 3-D dust map should replace it.
-A flat prior on $E\ge0$ looks
-harmless but is not: in the variable $\ln E$ it contributes $-\ln E$ to
-$-\ln p$, a constant gradient of $-1$ with no restoring force.  Any star the
-model cannot fit then inflates its $E$ without bound and drags the global
-extinction curve along.  The log-normal bounds $E$ around $0.1$ nepers without saying much about the
-dusty stars.
+**There is no prior on $E$.**  The model maximizes the joint likelihood, so $E$
+is a free latent parameter and each star's extinction is fixed by its own data
+(multi-band photometry plus parallax).  A future version may add a prior from a
+3-D dust map (e.g. Bayestar19) and CSFD; that is the natural way to constrain
+stars whose own data leave the $E$--distance direction poorly determined.
 
 *Diagnostic:* on a small or under-trained model, $E$ absorbs any spectral-shape
 error the network has not yet learned (a blackbody is bluer than a real star, so
-the fit reddens it).  Watch the median $E$ against the prior: if it sits several
-sigma away, the intrinsic spectrum is not converged yet.
+the fit reddens it).  A large fitted $E$ therefore usually means the intrinsic
+spectrum has not converged, not that the stars are dusty.
 
 Rotation, binarity and other model errors are not handled beyond the Gaussian
 likelihood; a Student-t data term is the natural next extension and mirrors the
@@ -356,6 +397,10 @@ sister project.
   $10^{-18}\ \mathrm{W\,m^{-2}\,nm^{-1}}$.  In cgs that is
   $10^{-16}\ \mathrm{erg\,s^{-1}\,cm^{-2}\,\AA^{-1}}$.  `filters.ab_magnitude`
   converts between the two and is unit-tested against a flat spectrum.
+* **Photometry stays native.**  Each band's likelihood is Gaussian in the
+  space its catalog reports: flux (nanomaggies), AB magnitude, or Vega
+  magnitude.  `obs/space` and `bands/ab_offset` record the choice; the learned
+  zero point is always an offset against the AB system.
 * **$E$ is in nepers, not magnitudes.**  $A = E R$ is a log-flux attenuation.
   A factor of $1/0.921$ converts an $E$ at 5500 Å to a $V$-band magnitude, but
   no such conversion is applied anywhere: the model is defined in log flux.
@@ -378,7 +423,8 @@ Working end to end:
 * prior sample + Gaia positions/parallax/photometry (GAVO, block queries);
 * SVO filter bank (18 bands over 3000–55000 Å);
 * SDSS, Pan-STARRS1, 2MASS and unWISE preparation via TAP, with both the
-  Gaia-id and the upload-join crossmatch paths;
+  Gaia-id and the upload-join crossmatch paths, and a diagnostic overview
+  figure per survey;
 * joint observation table and the intrinsic-spectrum network;
 * Gauss-Newton per-star solve and the interlaced Adam trainer;
 * `predict` for a set of stellar parameters.

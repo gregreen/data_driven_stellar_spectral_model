@@ -24,7 +24,7 @@ from .network import (
     forward,
     init_network,
     planck_ln_f_lambda_jax,
-    standardise_theta,
+    standardize_theta,
 )
 
 
@@ -105,7 +105,7 @@ def intrinsic_ln_f(gp: GlobalParams, theta, cfg: ModelConfig, lam):
     """
     teff = 5000.0 * jnp.exp(theta[..., 0] / 5.0)
     baseline = planck_ln_f_lambda_jax(lam, teff)
-    x = standardise_theta(theta, cfg.theta_mean, cfg.theta_scale)
+    x = standardize_theta(theta, cfg.theta_mean, cfg.theta_scale)
     return baseline + forward(gp.net, x, cfg.activation)
 
 
@@ -128,7 +128,7 @@ def initial_latent(
     extinction: float = 0.1,
     xi: float = 0.0,
 ) -> np.ndarray:
-    """``(theta, ln r, ln E, xi)`` initialised from the catalog and parallax.
+    """``(theta, ln r, ln E, xi)`` initialized from the catalog and parallax.
 
     ``r`` is in kpc, so a parallax of 1 mas corresponds to ``ln r = 0``.
     """

@@ -1,7 +1,7 @@
 """Pan-STARRS1 grizy photometry.
 
 There is no public PS1 DR2 TAP service that is reachable from this machine, so
-we use GAVO's ``gps1.main`` table, a value-added catalogue that combines PS1
+we use GAVO's ``gps1.main`` table, a value-added catalog that combines PS1
 3-pi photometry with Gaia astrometry.  Its ``d_ps1`` column is the PS1-Gaia
 separation of the blind crossmatch; we keep only well-matched rows.
 
@@ -41,7 +41,7 @@ SPEC = SurveySpec(
     extra_columns=("d_ps1", "n_obsps1"),
     reference="Flewelling et al. 2020 (PS1 DR2); GPS1 value-added table at GAVO",
     notes=(
-        "gps1.main is a blind Gaia x PS1 crossmatch, not the PS1 DR2 catalogue "
+        "gps1.main is a blind Gaia x PS1 crossmatch, not the PS1 DR2 catalog "
         "itself.  Verify photometry against MAST before publication."
     ),
 )
