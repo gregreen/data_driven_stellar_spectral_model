@@ -30,6 +30,83 @@ log = logging.getLogger(__name__)
 
 NANOMAGGIE_ZP = 22.5
 
+#: Exponent of the wavelength axis transform, ``x = a - b / lambda**c``.
+#: c = 1 is pure inverse wavelength (frequency), c = 0 is linear in lambda;
+#: 0.5 is the compromise used for the overview figures.
+WAVELENGTH_POWER = 0.5
+
+#: Wavelengths (um) that make good tick marks under the wavelength transform.
+_NICE_WAVELENGTHS = (
+    0.3, 0.35, 0.4, 0.45, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2, 1.5,
+    2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0,
+)
+
+
+def wavelength_scale(
+    lam_min: float, lam_max: float, power: float = WAVELENGTH_POWER
+):
+    """Forward/inverse functions for ``x = a - b / lambda**c``.
+
+    A log x axis stretches the blue end, but not the way a spectroscopist reads
+    a plot: the interesting structure (Balmer break, the J-PLUS narrow bands,
+    the 4000 A break) sits between 0.3 and 0.6 um, which a log axis still
+    compresses.  ``c = 1`` would make equal x intervals equal frequency
+    intervals; ``c = 0`` is linear in wavelength.  The default ``c = 0.5``
+    (proportional to ``1/sqrt(lambda)``) is the midpoint between the two: it
+    spreads the blue end out without collapsing the near-infrared.
+
+    ``a`` and ``b`` are fixed by the axis limits: ``x(lam_min) = 0`` and
+    ``x(lam_max) = 1``.
+    """
+    lam_min = float(lam_min)
+    lam_max = float(lam_max)
+    if not (0.0 < lam_min < lam_max):
+        lam_min, lam_max = 0.3, 10.5
+    c = float(power)
+    if abs(c) < 1e-6:
+        # The family degenerates at c = 0; fall back to a plain linear axis.
+        def forward(lam):
+            return (np.asarray(lam, dtype=float) - lam_min) / (lam_max - lam_min)
+
+        def inverse(x):
+            return lam_min + np.asarray(x, dtype=float) * (lam_max - lam_min)
+
+        return forward, inverse
+
+    b = 1.0 / (lam_min**-c - lam_max**-c)
+    a = b * lam_min**-c
+
+    def forward(lam):
+        return a - b * np.asarray(lam, dtype=float) ** -c
+
+    def inverse(x):
+        return (b / (a - np.asarray(x, dtype=float))) ** (1.0 / c)
+
+    return forward, inverse
+
+
+def _wavelength_axis(ax, lam_min: float, lam_max: float) -> None:
+    """Set the wavelength scale, the limits and the tick marks (um)."""
+    import matplotlib.ticker as mticker
+
+    forward, inverse = wavelength_scale(lam_min, lam_max)
+    ax.set_xscale("function", functions=(forward, inverse))
+    ax.set_xlim(lam_min, lam_max)
+    # Under 1/lambda the red end packs ticks together, so keep a candidate only
+    # if it is at least 5% of the axis away from the previous one.
+    ticks = [v for v in _NICE_WAVELENGTHS if lam_min <= v <= lam_max]
+    if len(ticks) < 3:
+        ticks = list(np.linspace(lam_min, lam_max, 5))
+    kept = [ticks[0]]
+    last = float(forward(ticks[0]))
+    for value in ticks[1:]:
+        x = float(forward(value))
+        if x - last >= 0.05:
+            kept.append(value)
+            last = x
+    ax.xaxis.set_major_locator(mticker.FixedLocator(kept))
+    ax.set_xticklabels([f"{v:g}" for v in kept], fontsize=7)
+
 
 def _plt():
     import matplotlib
@@ -121,6 +198,9 @@ def _sky_panel(ax, ra, dec, LogNorm) -> None:
         )
         cb.set_label("stars per bin", fontsize=8)
         cb.ax.tick_params(labelsize=7)
+        import matplotlib.ticker as mticker
+
+        cb.ax.xaxis.set_major_locator(mticker.LogLocator(numticks=4))
 
     # l = 0 at the centre, increasing to the left, as on any Galactic map.  The
     # edges are left unlabelled: l = 180 is the same meridian on both sides and
@@ -179,10 +259,11 @@ def _filter_panel(ax, key: str, bands, bandset) -> None:
         pivot_um = pivot * 1e-4
         ax.axvline(pivot_um, color=cmap(i / n), lw=0.6, ls=":")
         # Stagger the labels vertically: with twelve J-PLUS bands the narrow
-        # filters crowd into a few hundred Angstrom of x axis.
+        # filters crowd into a few hundred Angstrom of x axis.  A handful of
+        # wide bands sits on one row.
         ax.text(
             pivot_um,
-            1.03 + 0.08 * (i % 3),
+            1.03 + (0.08 * (i % 3) if n > 6 else 0.0),
             band,
             color=cmap(i / n),
             fontsize=7,
@@ -197,9 +278,8 @@ def _filter_panel(ax, key: str, bands, bandset) -> None:
             lo = min(lo, float(above.min()))
             hi = max(hi, float(above.max()))
     if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
-        ax.set_xlim(lo / 1.03, hi * 1.03)
+        _wavelength_axis(ax, lo / 1.03, hi * 1.03)
     ax.set_ylim(0.0, 1.45 if n > 6 else 1.25)
-    ax.xaxis.set_major_locator(mticker.MaxNLocator(nbins=6))
     ax.set_xlabel(r"$\lambda$ [$\mu$m]", fontsize=9)
     ax.set_ylabel(r"$T(\lambda)$ / max", fontsize=9)
     ax.set_title("Filter profiles", fontsize=10)
@@ -240,6 +320,9 @@ def _scatter_panel(ax, x, y, xlabel, ylabel, title, LogNorm, invert_y=False) -> 
         cb = ax.get_figure().colorbar(hb, ax=ax, fraction=0.046, pad=0.02)
         cb.set_label("sources", fontsize=7, labelpad=2)
         cb.ax.tick_params(labelsize=6)
+        import matplotlib.ticker as mticker
+
+        cb.ax.yaxis.set_major_locator(mticker.LogLocator(numticks=3))
 
     if invert_y:
         # Set the limits first: set_ylim() would otherwise re-sort them and
@@ -369,6 +452,75 @@ def survey_overview(
     )
 
     path = Path(path) if path is not None else PLOT_DIR / key / "overview.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=130, bbox_inches="tight")
+    plt.close(fig)
+    log.info("wrote %s", path)
+    return path
+
+
+def filters_overview(bandset, path: Optional[Path] = None) -> Optional[Path]:
+    """One panel showing every band of every survey on the model grid.
+
+    How the filter bank covers wavelength space at a glance: the optical block
+    (SDSS/PS1/Gaia), the J-PLUS narrow bands, the JHKs groups (2MASS, VVV,
+    DECam Y), WISE W1/W2 and the four IRAC bands.  Individual filters are not
+    labelled -- the curves are coloured by survey and a compact legend maps the
+    colours.
+    """
+    try:
+        plt, _ = _plt()
+    except Exception as exc:  # noqa: BLE001 - plotting must never fail a run
+        log.warning("matplotlib unavailable, skipping the filter overview: %s", exc)
+        return None
+
+    lam_um = np.asarray(bandset.lam, dtype=float) * 1e-4
+    surveys = list(bandset.surveys)
+    order = []
+    for s in surveys:
+        if s not in order:
+            order.append(s)
+
+    cmap = plt.get_cmap("tab10")
+    colors = {s: cmap(i % 10) for i, s in enumerate(order)}
+
+    fig, ax = plt.subplots(figsize=(12.0, 5.6))
+    for j, _name in enumerate(bandset.names):
+        t = np.asarray(bandset.transmission[j], dtype=float)
+        peak = t.max()
+        if peak <= 0:
+            continue
+        ax.plot(lam_um, t / peak, lw=0.9, alpha=0.85, color=colors[surveys[j]])
+
+    grid_lo = float(lam_um.min())
+    grid_hi = float(lam_um.max())
+    for edge in (grid_lo, grid_hi):
+        ax.axvline(edge, color="0.4", lw=1.0, ls="--", zorder=0)
+
+    _wavelength_axis(ax, grid_lo, grid_hi)
+    ax.set_ylim(0.0, 1.10)
+    ax.set_xlabel(r"$\lambda$ [$\mu$m]", fontsize=10)
+    ax.set_ylabel(r"$T(\lambda)$ / max", fontsize=10)
+    ax.grid(alpha=0.2)
+    ax.tick_params(labelsize=8)
+
+    handles = [plt.Line2D([], [], color=colors[s], lw=1.6, label=s) for s in order]
+    ax.legend(
+        handles=handles,
+        loc="center left",
+        bbox_to_anchor=(1.005, 0.5),
+        fontsize=8,
+        frameon=False,
+        title="survey",
+        title_fontsize=8,
+    )
+    ax.set_title(
+        f"{len(bandset.names)} bands from {len(order)} surveys, "
+        f"{grid_lo:.1f}-{grid_hi:.1f} \u00b5m (dashed: model grid limits)",
+        fontsize=11,
+    )
+
+    path = Path(path) if path is not None else PLOT_DIR / "filters" / "overview.png"
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=130, bbox_inches="tight")
     plt.close(fig)

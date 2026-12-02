@@ -91,7 +91,10 @@ def test_glimpse_merge_keeps_bands_measured_once():
     merged = glimpse._merge([a, b], star_index, ra, dec, bands)
     assert np.isclose(merged["mag3_6"][0], 10.0)
     assert np.isclose(merged["mag4_5"][0], 9.5)
-    assert np.isnan(merged["mag5_8"][0])
+
+
+def test_glimpse_has_only_the_two_useful_bands():
+    assert [b.name for b in glimpse.SPEC.bands] == ["3.6", "4.5"]
 
 
 # ---------------------------------------------------------------------------

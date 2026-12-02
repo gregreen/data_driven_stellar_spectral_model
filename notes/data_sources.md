@@ -148,9 +148,10 @@ photometry.
   overlapping IRAC data.  A band measured once passes through unchanged.
 * Per-band quality: `sn_* >= 5` and `m* >= 2` (number of detections).  The SQF
   bitmask is only documented by reference and is not decoded.
-* The magnitude error column is `d3_6m` / `d4_5m` / `d5_8m` / `d8_0m`.
-* 5.8 and 8.0 um are frequently absent for bright sources; in the current
-  338-star sample only 3.6 and 4.5 um have measurements.
+* The magnitude error column is `d3_6m` / `d4_5m`.
+* Only 3.6 and 4.5 um are used: the 5.8 and 8.0 um channels are much shallower
+  and are missing for almost every bright source (3 of 105 matched stars had
+  8.0 um), so keeping them only added two nearly empty bands.
 
 ## Filters
 
@@ -159,10 +160,10 @@ photometry.
   `Paranal/VISTA.J`, `Spitzer/IRAC.I1`, `GAIA/GAIA3.G` (case-sensitive;
   lowercase `PanSTARRS/PS1.g` is not found, and J-PLUS lives under `OAJ/`, not
   `J-PLUS/`).
-* The grid must reach **10.5 um**: IRAC I4 (8.0 um) spans 6.2-10.5 um, and any
-  band whose curve does not overlap the grid is silently dropped with "filter
-  has no overlap with the model grid" (this is how 5.5 um was noticed to be too
-  short).
+* The grid must reach **5.5 um**: WISE W2 (4.6 um) and IRAC I2 (4.5 um) have
+  transmission out to ~5.4 um, and any band whose curve does not overlap the
+  grid is silently dropped with "filter has no overlap with the model grid"
+  (this is how 5.5 um was noticed to be too short when IRAC I4 was included).
 
 ## TAP table uploads
 

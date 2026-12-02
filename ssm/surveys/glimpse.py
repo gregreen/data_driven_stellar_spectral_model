@@ -1,4 +1,4 @@
-"""GLIMPSE IRAC photometry (3.6, 4.5, 5.8, 8.0 um) from IRSA's TAP service.
+"""GLIMPSE IRAC photometry (3.6 and 4.5 um) from IRSA's TAP service.
 
 Reference: Churchwell et al. (2009), PASP 121, 213 (GLIMPSE);
 Whitney et al. (2011) and Meade et al. (in prep.) for the later surveys.
@@ -13,19 +13,24 @@ over three catalogues with different depths and footprints:
 ``deepglimpsec``
     Deep GLIMPSE: selected inner-Galaxy fields, the deepest of the three.
 
-A star in the plane usually appears in several of them, so this module merges
-them rather than treating them as separate surveys: for **each band** the
-measurements are combined with an inverse-variance weighted mean, which uses
-every measurement instead of keeping one of them and discarding the rest.  The
-three catalogues are reductions of overlapping IRAC data, so the combined error
-is inflated by the Birge ratio when the catalogues disagree; a band measured in
-only one catalogue passes through unchanged.
+Only the 3.6 and 4.5 um channels are used.  The 5.8 and 8.0 um channels are
+much shallower and are absent for almost every source in a bright-star sample
+(3 of 105 matched stars had 8.0 um), so they add nothing but two nearly always
+empty bands; the survey is defined by the two channels that carry information.
 
-Every catalogue reports the same four IRAC bands in Vega magnitudes, with the
-1-sigma magnitude error (``d3_6m`` ...), the signal-to-noise ratio
-(``sn_3_6`` ...) and the number of detections (``m3_6`` ...).  We keep bands
-with S/N >= 5 and at least two detections; the per-band SQF bitmask is
-documented only by reference, so it is not decoded here.
+A star in the plane usually appears in several catalogues, so this module
+merges them rather than treating them as separate surveys: for **each band**
+the measurements are combined with an inverse-variance weighted mean, which
+uses every measurement instead of keeping one of them and discarding the rest.
+The three catalogues are reductions of overlapping IRAC data, so the combined
+error is inflated by the Birge ratio when the catalogues disagree; a band
+measured in only one catalogue passes through unchanged.
+
+Every catalogue reports the IRAC bands in Vega magnitudes, with the 1-sigma
+magnitude error (``d3_6m`` ...), the signal-to-noise ratio (``sn_3_6`` ...) and
+the number of detections (``m3_6`` ...).  We keep bands with S/N >= 5 and at
+least two detections; the per-band SQF bitmask is documented only by reference,
+so it is not decoded here.
 
 Like VVV, this survey only overlaps the Galactic-plane part of the training
 sample, so stars outside the footprint are skipped without a query.
@@ -51,11 +56,11 @@ CATALOGS = (
     ("glimpse360c", 2),
 )
 
-#: Band name -> VizieR/IRSA column suffix.
-_SUFFIX = {"3.6": "3_6", "4.5": "4_5", "5.8": "5_8", "8.0": "8_0"}
+#: Band name -> IRSA column suffix.
+_SUFFIX = {"3.6": "3_6", "4.5": "4_5"}
 
 #: AB - Vega for the IRAC bands (IRAC instrument handbook).
-_AB_OFFSET = {"3.6": 2.79, "4.5": 3.26, "5.8": 3.74, "8.0": 4.13}
+_AB_OFFSET = {"3.6": 2.79, "4.5": 3.26}
 
 #: Total footprint: |b| < 2 deg over the whole plane.
 FOOTPRINT = dict(b_max=2.0)
@@ -89,8 +94,9 @@ SPEC = SurveySpec(
     ),
     reference="Churchwell et al. 2009, PASP 121, 213; GLIMPSE360/3D/Deep at IRSA",
     notes=(
-        "Four IRAC bands, merged across glimpse360c, glimpse3d_v1cat_tbl and "
-        "deepglimpsec: the smallest per-band uncertainty wins.  Vega mags."
+        "IRAC 3.6 and 4.5 um, merged across glimpse360c, glimpse3d_v1cat_tbl "
+        "and deepglimpsec: the measurements are combined with an "
+        "inverse-variance weighted mean.  Vega mags."
     ),
 )
 

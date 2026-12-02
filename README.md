@@ -89,7 +89,7 @@ ssm/
     jplus.py       J-PLUS DR4 twelve bands (CEFCA TAP)
     decaps.py      DECaPS2 grizY (NOIRLab Data Lab TAP)
     vvv.py         VVV JHKs (VizieR ASU, not TAP)
-    glimpse.py     GLIMPSE IRAC 3.6-8.0 um, 360+3D+Deep merged (IRSA TAP)
+    glimpse.py     GLIMPSE IRAC 3.6/4.5 um, 360+3D+Deep merged (IRSA TAP)
   prepare.py       the generic download -> crossmatch -> table driver
   filters.py       SVO filter download, band integration, band calibration
   extinction.py    CCM89 initialization, R(lambda|xi)
@@ -368,8 +368,8 @@ $$
 
 The band integral is a weighted sum over the model bins and is evaluated with
 `logsumexp` (the spectrum spans ten orders of magnitude between 3000 Å and
-10.5 µm, the red edge of IRAC I4).  `a` and `c` are zero-centered with narrow
-priors (0.05 in $\ln T$);
+5.5 µm, the red edge of WISE W2 and IRAC I2).  `a` and `c` are zero-centered
+with narrow priors (0.05 in $\ln T$);
 `z_b` is a magnitude zero point with a 0.02 mag prior.  There is deliberately no
 constant term in the shape correction: it would be exactly degenerate with
 $z_b$.
@@ -464,7 +464,7 @@ Working end to end:
 
 * prior sample + Gaia positions/parallax/photometry (GAVO, block queries),
   optionally enriched with Galactic-plane stars (`--n-plane`);
-* SVO filter bank (42 bands over 3000–105000 Å, i.e. 0.3–10.5 µm);
+* SVO filter bank (40 bands over 3000–55000 Å, i.e. 0.3–5.5 µm);
 * SDSS, Pan-STARRS1, 2MASS, unWISE, J-PLUS DR4, DECaPS2, VVV and GLIMPSE
   preparation, with the Gaia-id, Gaia-crossmatch-join, upload-join and
   non-TAP (VizieR ASU) routes, and a diagnostic overview figure per survey;
@@ -487,9 +487,9 @@ Known data limitations, in the order they will bite:
   the module uses the ASU endpoint of the Harvard mirror with one cached cone
   search per star.  Only plane stars are queried, and the bright end is
   saturated, so a sample of bright spectroscopic stars matches only a handful.
-* **GLIMPSE** matches the plane stars, but the 5.8 and 8.0 µm magnitudes are
-  absent for almost all bright, high-latitude-plane sources in the current
-  sample; the bands are declared and will fill in for fainter stars.
+* **GLIMPSE** carries only the 3.6 and 4.5 µm channels: the 5.8 and 8.0 µm
+  channels are far shallower and are absent for almost every bright source
+  (3 of 105 matched stars had 8.0 µm), so they were dropped.
 * **DECaPS2** and **J-PLUS** cover the southern and northern sky respectively,
   so each sees a few dozen of the 338 stars.
 

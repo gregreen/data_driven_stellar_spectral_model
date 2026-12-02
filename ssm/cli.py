@@ -55,7 +55,7 @@ def cmd_prepare_priors(args):
 
 
 def cmd_download_filters(args):
-    from .filters import build_band_set
+    from .filters import build_band_set, load_band_set
 
     grid = ModelConfig(
         lam_min=args.lam_min,
@@ -63,6 +63,21 @@ def cmd_download_filters(args):
         resolving_power=args.resolving_power,
     ).wavelength_grid()
     build_band_set(grid, registry.all_bands(), force=args.force)
+    _write_filters_overview(load_band_set())
+
+
+def _write_filters_overview(bandset):
+    from .diagnostics import filters_overview
+
+    path = filters_overview(bandset)
+    if path is not None:
+        print(f"wrote {path}")
+
+
+def cmd_plot_filters(args):
+    from .filters import load_band_set
+
+    _write_filters_overview(load_band_set())
 
 
 def cmd_prepare(args):
@@ -255,10 +270,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("download-filters", help="download SVO filter curves")
     sp.add_argument("--lam-min", type=float, default=3000.0)
-    sp.add_argument("--lam-max", type=float, default=105000.0)
+    sp.add_argument("--lam-max", type=float, default=55000.0)
     sp.add_argument("--resolving-power", type=float, default=300.0)
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_download_filters)
+
+    sp = sub.add_parser(
+        "plot-filters", help="redraw plots/filters/overview.png from filters.h5"
+    )
+    sp.set_defaults(func=cmd_plot_filters)
 
     sp = sub.add_parser("prepare", help="download and crossmatch one survey")
     sp.add_argument("key", choices=[s.key for s in registry.SURVEYS])

@@ -37,8 +37,8 @@ Acceptance: 299/300 stars returned for a 300-star sample (one source is not in
 
 - [x] `ssm download-filters`: `astroquery.svo_fps.SvoFps` for each registered
       band, resampled onto the model grid.
-- [x] Model grid 3000–105000 Å, log-spaced (default R = 300); the red limit is
-      set by IRAC I4 at 8.0 µm (curve out to 10.5 µm).
+- [x] Model grid 3000–55000 Å, log-spaced (default R = 300); the red limit is
+      set by WISE W2 / IRAC I2 at 4.5–4.6 µm (curves out to 5.5 µm).
 - [x] Pivot wavelengths and characteristic widths stored with the curves.
 - [x] Band integration as a weighted sum with `logsumexp`.
 - [x] Unit test: a flat spectrum reproduces the analytic AB magnitude.
@@ -64,7 +64,8 @@ Acceptance: 299/300 stars returned for a 300-star sample (one source is not in
 - [x] `vvv` (VizieR II/376/vvv4 through the Harvard ASU endpoint, JHKs; one
       cached cone per star inside the footprint).
 - [x] `glimpse` (IRSA `glimpse360c` + `glimpse3d_v1cat_tbl` + `deepglimpsec`,
-      IRAC 3.6-8.0 µm, merged per band with an inverse-variance weighted mean).
+      IRAC 3.6 and 4.5 µm, merged per band with an inverse-variance weighted
+      mean; the 5.8 and 8.0 µm channels are too sparse to keep).
 - [x] Gaia `G/BP/RP` attached from the prior table, no extra download.
 - [x] One diagnostic overview per survey (`plots/<key>/overview.png`): Galactic
       sky distribution/density, sources per band, filter profiles restricted to
