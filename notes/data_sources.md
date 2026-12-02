@@ -153,8 +153,77 @@ photometry.
   and are missing for almost every bright source (3 of 105 matched stars had
   8.0 um), so keeping them only added two nearly empty bands.
 
-## Filters
+## Gaia BP/RP spectra (Gaia@AIP)
 
+* Token: `~/.config/ssm/aip_token` (or `$AIP_TOKEN`), sent as
+  `Authorization: Token <token>`.  Never commit it; `data/secrets/` is ignored
+  as a fallback location.
+* Two services, in sequence:
+  1. TAP `https://gaia.aip.de/tap` — any query returning a `source_id` column,
+     at most **1000 ids per request**;
+  2. UWS `https://gaia.aip.de/uws/data-delivery` — `POST job_id=<TAP job id>`
+     with `table_name=xp_continuous_mean_spectrum`, then poll the returned job
+     URL (`pyvo.dal.AsyncTAPJob`) and `fetch_result()`.
+* `datalink/links` is **not** the data path: it returns documentation and
+  auxiliary links.  POSTing a query there gives 405, and the DR3-era
+  "POST query -> JSON link" flow no longer exists.
+* The delivered product is the continuous representation: for each band
+  `{bp,rp}_coefficients`, `{bp,rp}_coefficient_errors`,
+  `{bp,rp}_coefficient_correlations`, plus `*_n_relevant_bases`,
+  `*_chi_squared`, `basis_function_id` and `spec_proc_flag`.  There are no
+  sampled-flux columns unless the delivery is asked for a different structure.
+* Delivered widths (DR4, 2026-12): **BP 51 coefficients, RP 55**.  Read the
+  width off the data; do not assume 55 for both.
+* `{bp,rp}_coefficient_correlations` is **packed**, not a full matrix: the flat
+  list is the row-major lower triangle below the unit diagonal, so it has
+  `n(n-1)/2` values (1275 for BP, 1485 for RP).  Unpacking it that way and then
+  symmetrising gives positive-definite covariances for every star in the pilot
+  block; the upper-triangle reading does not.  `gaia_xp._unpack_correlations`
+  does this, accepting a full `n**2` block too.
+* The columns arrive as VOTable **variable-length arrays**, which astropy reads
+  as an object column of masked arrays; `np.asarray(col, dtype=float)` raises
+  `ValueError: setting an array element with a sequence`.
+* `C = diag(sigma) corr diag(sigma)`; `gaia_xp.coefficient_covariance` builds it.
+* Around a release the service is overloaded: 429/502/504 are routine.
+  **The jobs themselves succeed** — a 504 on `GET /tap/async/<id>` is a gateway
+  time-out while polling, not a failed query.  Consequences, all now handled:
+  - poll only `<job>/phase` and retry that one request; never resubmit a job
+    that may be running;
+  - after a failed submission, look for the job in `/tap/async` (its `query`
+    parameter is in the job document) and adopt it;
+  - reuse an already `COMPLETED` job with the identical ADQL instead of
+    resubmitting (`tap_query` does this automatically).
+* Leftover `PENDING`/`EXECUTING` jobs each hold one of the server's **ten**
+  database connections.  Once they are all taken every request is refused with
+  `429 max connections reached: 10`, including `GET /tap/capabilities`'s
+  siblings.  `ssm download-xp --cancel-pending` aborts them (`POST <job>/phase`
+  with `PHASE=ABORT`).
+* Timing on a healthy service: TAP job ~30 s end to end, delivery job ~10-15 s
+  for 20 spectra (1.3 MB), so a 1000-star block is minutes.
+
+## The XP forward operator (GaiaXPy's DR4 simulator)
+
+`gaiaxpy.simulator.simulate` (GaiaXPy 3, **Python >= 3.11**, installed from
+`git+https://github.com/gaia-dpci/GaiaXPy.git`) maps a sampled energy flux in
+W m^-2 nm^-1 to the 51 BP / 55 RP DR4 coefficients.
+
+* Input grid: any strictly increasing array in **300-1200 nm** (nm, not
+  Angstrom).  The simulator rebins onto fixed 1 nm grids, BP 310-1000 nm and
+  RP 580-1200 nm, with a trapezoidal bin average.
+* The map is **affine**, verified by `scripts/check_simulator_linearity.py`:
+  - zero response **fails**: `S(0) = b`, `|b| = 0.71` (BP) / `1.00` (RP);
+  - homogeneity holds to 4e-9 (BP) / 8e-9 (RP), additivity to 3e-9 / 5e-9;
+  - the faint end (flux < 1e-1 of a G~15 star) drifts to 1.5e-5 because
+    `anti_correct_data` subtracts a correction **binned by magnitude**.
+  So `S(f) = P f + b`, with `P e_j = S(e_j) - S(0)` and `b` ~1e-8 of a real
+  coefficient vector.
+* The cheap way to get `P` is the basis probe in `ssm/xp_projection.py`
+  (`ssm xp-projection`): 416 model-grid points for the default R=300 grid,
+  about 70 s, cached per chunk in `data/gaia_xp/probe_cache/`.
+* Cost note: a `simulate` call reloads the instrument ensemble (~4 s), so pass
+  many spectra per call; each additional spectrum is a couple of matvecs.
+
+## Filters
 * `astroquery.svo_fps.SvoFps`, IDs like `PAN-STARRS/PS1.g`, `SLOAN/SDSS.u`,
   `2MASS/2MASS.J`, `WISE/WISE.W1`, `OOJ/JPLUS.J0395`, `CTIO/DECam.g`,
   `Paranal/VISTA.J`, `Spitzer/IRAC.I1`, `GAIA/GAIA3.G` (case-sensitive;

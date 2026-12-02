@@ -140,13 +140,58 @@ the full sample.
 
 ## Phase 7 — spectral observables
 
-- [ ] Gaia BP/RP coefficients (`observables/gaia_xp.py` has the full design):
-      project the spectrum onto the 55+55 Hermite basis with GaiaXPy, use the
-      full coefficient covariance, learn a BP and an RP zero point.
+- [ ] Gaia BP/RP coefficients: the acquisition side lives in phase 8;
+      `observables/gaia_xp.py` has the residual, the covariance and the
+      projection placeholder.
 - [ ] Euclid NISP spectra: resample to the native pixel grid, per-grism zero
       point, full covariance when available.
 - [ ] Optionally treat the XP coefficient covariance as low-rank to keep the
       per-star solve cheap.
+
+## Phase 8 — Gaia DR4 BP/RP spectra (acquisition done, observables pending)
+
+- [x] `ssm/gaia_xp.py`: a TAP job listing the source ids on `gaia.aip.de/tap`
+      (at most 1000 ids per request) followed by a `uws/data-delivery` job with
+      `table_name=xp_continuous_mean_spectrum`, polled as a UWS job.
+- [x] Token lookup outside the repository (`~/.config/ssm/aip_token`, then
+      `$AIP_TOKEN`); retries with a linear backoff for the 429/502/504 the
+      archive returns under load.
+- [x] Store the continuous representation: `{bp,rp}_coefficients`,
+      `*_errors`, `*_correlations` (squared up on load), basis/chi-squared
+      metadata, plus the raw VOTables in `data/raw/gaia_xp/<release>/`.
+- [x] `ssm download-xp [--max-stars N] [--release gaiadr4] [--dry-run]`.
+- [ ] Download the full harmonized sample (3246 stars, 4 blocks).
+- [x] **Gaia Archive backend** (`--source archive`): authenticated TAP, the
+      20 GB job quota respected by deleting every job, and the **DR3 -> DR4**
+      translation through `gaiadr4.dr3_neighbourhood` (16 294 of 16 384 stars
+      mapped; 78 matches are not flagged probable; 90 have no counterpart).
+- [x] **Photometry for the 16 384-star sample**: `data/priors/priors_xp16k.h5`
+      (16 299 stars) and all eight surveys prepared into
+      `data/training_xp16k/` (unWISE 15 424, 2MASS 14 894, Pan-STARRS1 10 934,
+      SDSS 8106, J-PLUS 2578, GLIMPSE 402, DECaPS2 365, VVV 134).
+- [x] **Parallaxes** for the same stars: `ssm download-parallaxes`,
+      `data/gaia_xp/parallaxes_16384.h5` (16 294 stars, 15 708 with finite
+      values, median error 0.024 mas).
+- [ ] **XP spectra for the 16 384**: blocked by throughput, not by code.  The
+      archive costs 30-60 s per spectrum through DataLink (140 h for the set) and
+      the AIP service was down all evening; one resumable stream is running and
+      `scripts/aip_watchdog.py` takes the whole set if AIP returns.
+- [x] **Projection matrices.** `ssm xp-projection` probes
+      `gaiaxpy.simulator.simulate` with Cartesian basis vectors on the model's
+      own wavelength grid (`P e_j = S(e_j) - S(0)`), writes
+      `data/gaia_xp/{projection.npz,P_bp.npy,P_rp.npy}` (51x874 and 55x874,
+      zeros outside 310-1000 nm / 580-1200 nm), and
+      `tests/test_xp_projection.py` checks `c = P f + b` against the simulator on
+      random spectra (agreement 5e-9 BP, 1e-8 RP), and
+      `tests/test_xp_projection_families.py` does the same one test per spectral
+      family (37 families, from power laws to Poisson noise to spline-random
+      curves, plus a six-decade brightness scan; agreement 6-9e-9 throughout).
+      The simulator is **affine, not linear**: `|b| ~ 1` coefficient unit, so the
+      per-instrument zero point absorbs `b`.
+- [ ] Wire the XP residual into `GlobalParams` and the per-star latent stack,
+      with a BP and an RP zero point in magnitude space and their priors.
+- [ ] Optional: keep the coefficient covariance low-rank so the per-star
+      solve stays cheap.
 
 ## Open questions
 
@@ -161,5 +206,6 @@ the full sample.
 3. **Absolute flux scale.**  With parallaxes present the flux scale is pinned.
    For a run without parallaxes there is a global degeneracy between the network
    output bias and the distance scale; document this before using such a run.
-4. **Gaia DR4.**  When the archive returns, switch `GAIA_ARCHIVE` and add the
-   XP coefficients; DR4's astrometry also changes the parallax prior.
+4. **Gaia DR4.**  The XP acquisition path is in place (phase 8); what remains
+   is the published projection matrices and the training wiring.  DR4's
+   astrometry also changes the parallax prior.

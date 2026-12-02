@@ -91,6 +91,8 @@ ssm/
     vvv.py         VVV JHKs (VizieR ASU, not TAP)
     glimpse.py     GLIMPSE IRAC 3.6/4.5 um, 360+3D+Deep merged (IRSA TAP)
   prepare.py       the generic download -> crossmatch -> table driver
+  gaia_xp.py       Gaia BP/RP spectra via the Gaia@AIP data delivery service
+  xp_projection.py the c = P f_lambda matrices, probed with GaiaXPy
   filters.py       SVO filter download, band integration, band calibration
   extinction.py    CCM89 initialization, R(lambda|xi)
   network.py       ResNet, blackbody baseline, pytree helpers
@@ -100,7 +102,7 @@ ssm/
     base.py        the observable contract (one shared Spectrum)
     photometry.py  one value per band, in the catalog's native space
     parallax.py    Gaia parallax
-    gaia_xp.py     contract + notes (not implemented)
+    gaia_xp.py     linear projection c = P f_lambda, whitened by the covariance
     euclid.py      contract + notes (not implemented)
   dataset.py       joint dense observation table + whitening of the theta prior
   train.py         interlaced Adam / Gauss-Newton loop
@@ -111,6 +113,7 @@ data/
   priors/harmonized_catalog.h5   copy of the merge_coordinates output (~1 GB)
   priors/priors.h5               sampled stars with positions and parallaxes
   raw/<survey>/                  cached TAP downloads (never tracked)
+  raw/gaia_xp/<release>.h5       BP/RP coefficients + errors + correlations
   interim/tap/                   query cache, one FITS file per query hash
   training/<survey>/<survey>.h5  prepared per-survey tables
   filters/filters.h5             filter curves on the model grid
@@ -149,12 +152,123 @@ ssm prepare-all
 # 4. assemble the joint table
 ssm build-observations
 
-# 5. a tiny end-to-end fit
+# 5. Gaia BP/RP spectra (needs an API token, see below)
+ssm download-xp --max-stars 1000
+ssm xp-projection                      # the c = P f_lambda matrices
+# 6. a tiny end-to-end fit
 ssm train --run-name debug --tiny
 ```
 
 `ssm info` prints what exists on disk, and `ssm smoke-test` runs steps 1–5 on a
 handful of stars (useful as a first check after checkout).
+
+## Gaia BP/RP spectra
+
+Gaia DR4 publishes the two low-resolution spectra as a **continuous
+representation**: 51 coefficients per band for BP and 55 for RP, with
+per-coefficient errors and the coefficient correlation matrix.  `ssm
+download-xp` fetches them through the Gaia@AIP data delivery service:
+
+1. a TAP job on `https://gaia.aip.de/tap` that selects the `source_id`s (at most
+   **1000 per request**, so the code chunks), then
+2. a delivery job on `https://gaia.aip.de/uws/data-delivery` with
+   `table_name=xp_continuous_mean_spectrum`, polled as a UWS job.
+
+Output: `data/raw/gaia_xp/gaiadr4.h5` with `source_id`, `bp_coefficients`,
+`bp_errors`, `bp_correlations` (and the RP equivalents) plus the bookkeeping
+columns.  The correlations arrive packed as the row-major lower triangle and are
+squared up on load, so `gaia_xp.coefficient_covariance` returns a full
+positive-definite covariance.  Each block is cached in
+`data/raw/gaia_xp/<stem>_blocks/` (keyed by the block's own ids) and the raw
+VOTables are kept under `data/raw/gaia_xp/<release>/`, so an interrupted run
+resumes where it stopped; `--force` re-downloads.
+
+**Two services, one product.**  `--source aip` uses the Gaia@AIP delivery service
+(token, above); `--source archive` uses the ESA Gaia Archive (an account, see
+below).  Both return the same 27-column continuous representation.  The archive
+needs a **DR3 -> DR4 translation** first, because a `source_id` is only unique
+within a release: `gaiadr4.dr3_neighbourhood` supplies it, and ids without a
+`probable_match` are kept but flagged.  `--source archive` runs the mapping
+automatically and stores both `source_id` (DR4) and `dr3_source_id`.
+
+```bash
+ssm download-xp --sample 16384 --seed 0        # 16 384 random harmonized stars
+ssm download-xp --sample 16384 --shards 4 --shard 0 --block-size 6
+ssm merge-xp --pattern 'data/raw/gaia_xp/xp_sample_*_shard*.h5' --out data/raw/gaia_xp/xp_sample_16384.h5
+ssm download-parallaxes --ids-file data/raw/gaia_xp/xp_sample_16384_ids.npy
+```
+
+**Speed, measured.**  The archive serves DR4 XP only through DataLink and costs
+**30-60 s per spectrum** (43 s for one star, 143 s for five, a 5-minute gateway
+timeout for twenty) whatever the file format or data structure, so 16 384 stars
+is a 140-hour job there.  The AIP delivery service returned 20 spectra in ~10 s,
+so it is the path to use when it is up.  The account's result space is capped (20
+GB), so the client deletes every asynchronous job as soon as it has the rows.
+
+**The token.**  Create one at `https://gaia.aip.de` and keep it **outside the
+repository**:
+
+```bash
+mkdir -p ~/.config/ssm
+printf '%s' 'YOUR_TOKEN' > ~/.config/ssm/aip_token
+chmod 600 ~/.config/ssm/aip_token
+```
+
+Lookup order: `--token PATH`, then `$AIP_TOKEN`, then
+`~/.config/ssm/aip_token`, then `data/secrets/aip_token` (git-ignored as a
+safety net).  `ssm download-xp --dry-run` prints the request without sending it.
+
+**When the archive is busy.**  429/502/504 answers are routine around a data
+release, but the *jobs* still finish: a gateway timeout while polling is not a
+failed query.  The client therefore polls only `<job>/phase` (retrying that one
+request), adopts or reuses a job whose ADQL matches instead of resubmitting,
+and never abandons a job that may still be running.  Unfinished jobs hold one of
+the archive's ten database connections each; when they are all taken every
+request is refused with `429 max connections reached: 10`, and
+
+```bash
+ssm download-xp --cancel-pending     # abort this account's unfinished jobs
+```
+
+drains them before starting.
+
+**The observable.**  `observables/gaia_xp.py` implements the linear projection
+`c = P f_lambda` with a whitening by the coefficient covariance, and the
+matrices are now **measured**, not guessed:
+
+```bash
+ssm xp-projection            # about a minute, writes data/gaia_xp/
+```
+
+That probes GaiaXPy's DR4 simulator (`gaiaxpy.simulator.simulate`, installed
+from git; it needs Python >= 3.11) with Cartesian basis vectors on the model's
+own wavelength grid, giving one column per model grid point:
+
+* the map is **affine**, `S(f) = P f + b`, with `P` linear to ~1e-9 relative and
+  `|b| ~ 1` coefficient unit -- about 1e-8 of a G=15 star's coefficient vector,
+  so `b` folds into the per-instrument zero point and `P` is all the likelihood
+  needs (`scripts/check_simulator_linearity.py` verifies the three defining
+  properties: zero response fails, homogeneity and additivity hold to ~1e-9);
+* columns outside the instrument range (310-1000 nm for BP, 580-1200 nm for RP)
+  are zero, so `P` has one column per model grid point and no resampling step is
+  needed inside the likelihood;
+* `tests/test_xp_projection.py` re-simulates random spectra and checks
+  `c = P f + b` to better than 1e-6 relative (measured: 5e-9 BP, 1e-8 RP);
+* `tests/test_xp_projection_families.py` repeats that check **one test per
+  spectral family** -- power laws, blackbodies, reddened blackbodies, sinusoids
+  from well sampled to sub-sampled, Gaussian combs, emission spikes, white and
+  random-walk noise, Poisson photon noise, spline-random curves and their
+  products -- so a failure names the kind of spectrum that broke it:
+
+  ```bash
+  pytest tests/test_xp_projection_families.py -v   # 37 families + a brightness scan
+  ```
+
+  Measured agreement: 5.8e-9 to 9.1e-9 for every family, and the leftover is the
+  same constant vector in each case.
+
+`data/gaia_xp/projection.npz` keeps the probe grids, matrices and offsets;
+`P_bp.npy`/`P_rp.npy` are the matrices in the layout the observable loads.
 
 ## Data flow
 
