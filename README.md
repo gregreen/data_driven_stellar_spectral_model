@@ -191,7 +191,9 @@ The upload echoes `p.sid`, so the association is already known when the rows
 come back; the client only keeps the **nearest** match per star inside the
 tolerance, applies the survey's quality cuts, and keeps the photometry in the
 catalog's **native space**: flux for a flux catalog, AB magnitude for an AB
-catalog, Vega magnitude for a Vega catalog.
+catalog, Vega magnitude for a Vega catalog.  Quality cuts judge each *band*
+rather than each row, so partial photometry survives (see *Partial photometry
+is the norm* below).
 
 Output: `data/training/<survey>/<survey>.h5` with
 `star_index, ra, dec, sep_arcsec, value_<band>, error_<band>` and a sidecar
@@ -231,8 +233,8 @@ See *Training* below.
 ## The survey contract
 
 A new survey is one module in `ssm/surveys/` plus one line in
-`ssm/registry.py`.  The module declares a `SurveySpec` and, optionally, `cuts`
-and `band_values`:
+`ssm/registry.py`.  The module declares a `SurveySpec` and, optionally, `cuts`,
+`band_masks` and `band_values`:
 
 ```python
 SPEC = SurveySpec(
@@ -244,8 +246,8 @@ SPEC = SurveySpec(
     ra_col="ra", dec_col="dec",
     gaia_id_col="source_id",       # omit if absent -> positional upload join
     max_separation_arcsec=1.0,
-    where="t.flux_g > 0",          # server-side quality cuts
-    extra_columns=("flags",),
+    where="",                      # server-side quality cuts, if any
+    extra_columns=("flags_g", "flags_r"),
     reference="DESI Collaboration 2024",
 )
 ```
@@ -262,10 +264,30 @@ What the driver guarantees:
 What the module must guarantee:
 
 * the band list is in a fixed order and every `svo_id` exists in SVO;
-* `cuts(raw, spec)` returns a boolean mask for quality flags that ADQL cannot
-  express;
+* `cuts(raw, spec)` returns a boolean mask of **rows** to throw away, for
+  quality problems that disqualify the object itself (not a star, bad
+  astrometry, unusable crowding);
+* `band_masks(raw, spec)` returns a boolean mask **per band**, for flags that
+  apply to one measurement only.  A band that fails becomes `nan` while the
+  other bands of the same row are kept;
 * its magnitudes are tagged correctly (AB, or Vega through
   `BandSpec.ab_offset`), so the model can predict in the same space.
+
+### Partial photometry is the norm
+
+A survey contributes whatever valid measurements it has, band by band.  PS1
+*gri* without *zy*, or W1 without W2, is better than nothing, so no row is
+discarded because a band is missing or because a flag failed in one band.  The
+only row-level rejection after the crossmatch is a row in which *every* band
+failed the quality mask, since such a row carries no information.
+
+### Non-detections are measurements
+
+Zero and negative fluxes are not a reason to discard a source.  Near the
+detection limit, fluxes scatter around zero, and a value of $-0.8 \pm 1.2$ nJy is
+a legitimate constraint on the spectrum.  Quality flags (`qf`, `ph_qual`,
+`fracflux`, the reported uncertainty) are what separate a real, if faint,
+measurement from a broken one; the sign of the flux never is.
 
 ## The observable contract
 

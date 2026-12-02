@@ -7,9 +7,15 @@ Ks 1.85) are the ones used in Zhang, Green & Rix (2023), which in turn follow
 Blanton & Roweis (2007).  They are accurate to a few hundredths of a magnitude
 for the stellar colors in the training set, and the per-band zero point that
 the model learns absorbs the residual.
+
+Quality is judged **per band** (see :func:`band_masks`): the 3-character
+``ph_qual`` string is read position by position, so a solid J detection is kept
+even when H or Ks were not measured above the survey's signal-to-noise limit.
 """
 
 from __future__ import annotations
+
+from typing import Dict
 
 import numpy as np
 
@@ -31,26 +37,38 @@ SPEC = SurveySpec(
     max_separation_arcsec=1.0,
     extra_columns=("ph_qual", "j_snr", "h_snr", "k_snr"),
     reference="Skrutskie et al. 2006, AJ 131, 1163",
-    notes="Vega -> AB offsets from Blanton & Roweis (2007), as in Zhang+2023.",
+    notes=(
+        "Vega -> AB offsets from Blanton & Roweis (2007), as in Zhang+2023.  "
+        "Quality flags are applied per band, not per row."
+    ),
 )
 
-_BAD_QUALITY = set("U X E F Z".split())
+#: 2MASS ``ph_qual`` letters we do not accept: U and X are upper limits or
+#: non-detections, E and F flag confusion or a failed profile fit, Z marks a
+#: (near-)saturated measurement whose photometric zero point is unreliable.
+_BAD_QUALITY = frozenset("U X E F Z".split())
+
+#: Signal-to-noise column of each band, in ``SPEC.bands`` order.
+_SNR_COL = {"J": "j_snr", "H": "h_snr", "Ks": "k_snr"}
 
 
-def cuts(raw, spec=SPEC):
+def band_masks(raw, spec=SPEC) -> Dict[str, np.ndarray]:
+    """Per-band quality from ``ph_qual`` and the survey S/N limit.
+
+    ``ph_qual`` holds one letter per band in JHK order, so it has to be indexed
+    by band rather than tested as a whole.
+    """
     ph_qual = np.asarray(raw["ph_qual"])
     if ph_qual.dtype.kind == "S":
         ph_qual = np.char.decode(ph_qual)
-    ok = np.ones(len(ph_qual), dtype=bool)
-    for i in range(3):
-        for bad in _BAD_QUALITY:
-            ok &= np.array([ch[i] != bad for ch in ph_qual])
-    snr = np.vstack(
-        [np.asarray(raw["j_snr"], float), np.asarray(raw["h_snr"], float),
-         np.asarray(raw["k_snr"], float)]
-    )
-    return ok & np.all(snr > 3.0, axis=0)
+    masks: Dict[str, np.ndarray] = {}
+    for i, band in enumerate(spec.bands):
+        letter = np.array([q[i] if len(q) > i else "U" for q in ph_qual])
+        good_flag = ~np.isin(letter, list(_BAD_QUALITY))
+        snr = np.asarray(raw[_SNR_COL[band.name]], dtype=float)
+        masks[band.name] = good_flag & (snr > 3.0)
+    return masks
 
 
 def band_values(raw, spec=SPEC):
-    return to_band_values(raw, spec)
+    return to_band_values(raw, spec, masks=band_masks(raw, spec))

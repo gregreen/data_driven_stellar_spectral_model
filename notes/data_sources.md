@@ -44,8 +44,10 @@ provider.
 * `https://irsa.ipac.caltech.edu/TAP`, table `fp_psc`.
 * Vega magnitudes (`j_m`, `h_m`, `k_m`) with `*_cmsig`; AB offsets
   J+0.91, H+1.39, Ks+1.85.
-* `ph_qual` is a 3-character string (`'AAB'`); quality cuts are client-side.
-* `j_snr`, `h_snr`, `k_snr` exist and are used for a >3 cut.
+* `ph_qual` is a 3-character string (`'AAB'`), one letter per band in JHK
+  order, so it is indexed per band in `surveys/twomass.py:band_masks`; a J
+  detection with an H upper limit keeps J.
+* `j_snr`, `h_snr`, `k_snr` exist and are applied per band (> 3).
 
 ## unWISE
 
@@ -56,8 +58,28 @@ provider.
   remain valid measurements.
 * `primary` is a reserved word in IRSA's ADQL parser: selecting
   `t.primary AS primary` fails with `Invalid or unsupported ADQL query string`.
-  The `qf_*`, `nm_*` and `fracflux_*` flags are used instead.
+  The `qf_*`, `nm_*` and `fracflux_*` flags are used instead, per band, in
+  `surveys/unwise.py:band_masks`.
 * The join returns ~1.1 rows per star and takes ~20 s for 300 stars.
+
+## Quality cuts: rows versus bands
+
+Two hooks, with strictly different scope:
+
+* `cuts(raw, spec)` returns a **row** mask: the object itself is unusable (not
+  a star, bad astrometry, too crowded).  Everything is thrown away at once.
+* `band_masks(raw, spec)` returns a **band** mask: this measurement is unusable
+  but the others are fine.  The failing band becomes `nan`.
+
+The driver (`prepare.prepare_survey`) keeps a row as long as one band
+survives (`surveys.base.any_band_valid`) and picks the nearest match among
+rows that have usable photometry.  Measured effect on the 300-star sample:
+2MASS 256 -> 275 stars and 768 -> 804 band measurements; unWISE 301 -> 307
+stars and 602 -> 608 measurements.
+
+Never cut on `flux > 0`: a negative flux is a measurement, and the flags
+(`qf`, `fracflux`, `ph_qual`, the reported sigma) are what reject broken
+photometry.
 
 ## Filters
 

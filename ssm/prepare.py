@@ -11,6 +11,11 @@ crossmatch routes exist, chosen by ``SurveySpec.gaia_id_col``:
   the association; we only keep the nearest match within the tolerance and
   apply the survey's own quality cuts.
 
+Quality is split in two.  ``cuts`` vetoes whole rows (not a star, bad
+astrometry, unusable crowding).  ``band_masks`` vetoes individual bands, so a
+star measured in *gri* only, or in W1 but not W2, still contributes the
+measurements it does have.  A row is dropped only when every band failed.
+
 Photometry is written in the space the catalog reports (see
 ``surveys.base.to_band_values``): flux for a flux catalog, AB magnitudes for an
 AB catalog, Vega magnitudes for a Vega catalog.  The likelihood is evaluated in
@@ -34,7 +39,7 @@ import numpy as np
 from . import io, registry
 from .config import PRIORS_PATH, survey_meta_path, survey_path
 from .priors import load_priors
-from .surveys.base import SurveySpec, default_cuts
+from .surveys.base import SurveySpec, any_band_valid, default_cuts
 from .tap import TAPClient, position_upload
 
 log = logging.getLogger(__name__)
@@ -228,12 +233,29 @@ def prepare_survey(
     # one row per star: the nearest match
     sub = {"star_index": star_index[keep], "sep": sep[keep]}
     sub_raw = {k: v[keep] for k, v in raw.items()}
+
+    # --- photometry, in the catalog's native space ------------------------
+    # Bands are judged individually (see ``surveys.base.band_masks``): a star
+    # with gri but no zy, or W1 but no W2, is still useful.  Only rows where
+    # *every* band failed are dropped, and only then do we pick the nearest
+    # match, so that a duplicate row with usable photometry wins over a closer
+    # row without any.
+    values = spec_band_values(key)(sub_raw, spec)
+    usable = any_band_valid(values)
+    if not np.any(usable):
+        raise RuntimeError(
+            f"survey {key!r} matched stars but no band survived the quality "
+            "cuts; check band_masks/cuts against the catalog flags"
+        )
+    sub = {k: v[usable] for k, v in sub.items()}
+    sub_raw = {k: v[usable] for k, v in sub_raw.items()}
+    values = {band: (v[usable], e[usable]) for band, (v, e) in values.items()}
+
     nearest = _nearest_per_star(sub["star_index"], sub["sep"])
     sub = {k: v[nearest] for k, v in sub.items()}
     sub_raw = {k: v[nearest] for k, v in sub_raw.items()}
+    values = {band: (v[nearest], e[nearest]) for band, (v, e) in values.items()}
 
-    # --- photometry, in the catalog's native space ------------------------
-    values = spec_band_values(key)(sub_raw, spec)
     out = {
         "star_index": sub["star_index"],
         "ra": np.asarray(sub_raw["ra"], dtype=np.float64),
@@ -273,6 +295,17 @@ def prepare_survey(
         "n_downloaded": int(n_downloaded),
         "n_matched": int(len(out["star_index"])),
         "n_unique_stars": int(len(np.unique(out["star_index"]))),
+        "n_stars_any_band": int(
+            np.sum(
+                np.any(
+                    [
+                        np.isfinite(out[f"value_{band}"])
+                        for band in values
+                    ],
+                    axis=0,
+                )
+            )
+        ),
         "median_sep_arcsec": (
             float(np.median(out["sep_arcsec"])) if len(out["sep_arcsec"]) else None
         ),

@@ -1,11 +1,18 @@
 """Survey metadata and the conversion from a survey's own photometry to AB.
 
 A survey module in ``ssm/surveys`` only has to declare a :class:`SurveySpec`
-and, optionally, two small functions:
+and, optionally, three small functions:
 
 ``cuts(raw)``
-    Boolean mask of rows to keep (quality flags that cannot be expressed in
-    ADQL, or that are clearer in Python).
+    Boolean mask of **rows** to keep: quality problems that disqualify the
+    object itself (not a star, bad astrometry, unusably crowded).  A row cut
+    throws away every band at once, so it must never encode a per-band
+    property.
+``band_masks(raw)``
+    Boolean mask **per band**, judging each measurement on its own flags.  A
+    band that fails is returned as ``nan`` while the remaining bands of the
+    same row are kept, so partial photometry (say W1 without W2, or PS1 *gri*
+    without *zy*) is used band by band.
 ``to_band_values(raw, spec)``
     The default implementation in this module is almost always enough: it reads
     magnitudes (Vega or AB) or nanomaggie fluxes and returns ``{band: (value,
@@ -13,6 +20,10 @@ and, optionally, two small functions:
     flux catalog stays in flux, an AB-magnitude catalog stays in AB, a Vega
     catalog stays in Vega.  The model predicts in the same space, so each band's
     likelihood is Gaussian in the quantity the catalog actually measured.
+
+Positive flux is never a requirement.  Zero and negative fluxes are legitimate
+measurements of a faint source; the flags (not the sign of the flux) separate
+useful measurements from broken ones.
 
 Everything else -- the ADQL, the block upload, the crossmatch, the HDF5 layout --
 is generic and lives in ``ssm/prepare.py``.  Adding a survey therefore means
@@ -100,7 +111,9 @@ class SurveySpec:
         return tuple(cols)
 
 
-def to_band_values(raw, spec: SurveySpec) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+def to_band_values(
+    raw, spec: SurveySpec, masks: Optional[Dict[str, np.ndarray]] = None
+) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     """Extract ``{band: (value, sigma)}`` in each catalog's **native** space.
 
     No conversion happens here.  A ``nanomaggie`` band returns the flux and its
@@ -108,9 +121,12 @@ def to_band_values(raw, spec: SurveySpec) -> Dict[str, Tuple[np.ndarray, np.ndar
     band with ``ab_offset != 0``, AB otherwise) and its uncertainty.  The
     observable predicts in the same space (see ``registry.all_bands``).
 
-    Rows with a missing or non-positive uncertainty come back as ``nan`` and
-    are removed by the driver.  Fluxes may be zero or negative: a
-    non-detection is a measurement.
+    ``masks`` optionally supplies a per-band quality mask (``{band: mask}``,
+    normally from the module's ``band_masks``).  Bands that fail the mask, or
+    that have a missing or non-positive uncertainty, come back as ``nan`` for
+    that band only; the other bands of the same row survive.  Fluxes may be zero
+    or negative: a low signal-to-noise detection is a measurement, not a
+    missing value.
     """
     out: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
     for band in spec.bands:
@@ -121,6 +137,8 @@ def to_band_values(raw, spec: SurveySpec) -> Dict[str, Tuple[np.ndarray, np.ndar
             value = np.asarray(raw[band.mag_col], dtype=float)
             sigma = np.asarray(raw[band.err_col], dtype=float)
         bad = ~np.isfinite(value) | ~np.isfinite(sigma) | (sigma <= 0.0)
+        if masks is not None and band.name in masks:
+            bad = bad | ~np.asarray(masks[band.name], dtype=bool)
         out[band.name] = (
             np.where(bad, np.nan, value),
             np.where(bad, np.nan, sigma),
@@ -128,5 +146,21 @@ def to_band_values(raw, spec: SurveySpec) -> Dict[str, Tuple[np.ndarray, np.ndar
     return out
 
 
+def any_band_valid(values: Dict[str, Tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
+    """Rows with at least one usable band.
+
+    Partial photometry is the norm, not an error: PS1 *gri* alone, or W1 without
+    W2, still constrains the spectrum.  A row is therefore only dropped when
+    every band failed, which means the catalog had nothing to say about it.
+    """
+    if not values:
+        return np.zeros(0, dtype=bool)
+    usable = np.vstack([np.isfinite(value) for value, _ in values.values()])
+    return np.any(usable, axis=0)
+
+
 def default_cuts(raw, spec: SurveySpec) -> np.ndarray:
-    return np.ones(len(raw), dtype=bool)
+    """Keep every row: ``raw`` is a dict of columns, so no per-row vetoes."""
+    if not raw:
+        return np.zeros(0, dtype=bool)
+    return np.ones(len(next(iter(raw.values()))), dtype=bool)
