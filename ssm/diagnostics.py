@@ -134,9 +134,20 @@ def _filter_panel(ax, key: str, bands, bandset) -> None:
         peak = t.max()
         if peak <= 0:
             continue
-        ax.plot(lam_um, t / peak, lw=1.2, color=cmap(i / n), label=band)
+        ax.plot(lam_um, t / peak, lw=1.2, color=cmap(i / n))
         pivot = float(bandset.pivot[j])
-        ax.axvline(pivot * 1e-4, color=cmap(i / n), lw=0.6, ls=":")
+        pivot_um = pivot * 1e-4
+        ax.axvline(pivot_um, color=cmap(i / n), lw=0.6, ls=":")
+        ax.text(
+            pivot_um,
+            1.03,
+            band,
+            color=cmap(i / n),
+            fontsize=8,
+            ha="center",
+            va="bottom",
+            fontweight="bold",
+        )
         # Restrict the axis to the region where this response is non-negligible.
         above = lam_um[t > 0.01 * peak]
         if len(above):
@@ -144,11 +155,11 @@ def _filter_panel(ax, key: str, bands, bandset) -> None:
             hi = max(hi, float(above.max()))
     if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
         ax.set_xlim(lo / 1.03, hi * 1.03)
+    ax.set_ylim(0.0, 1.18)
     ax.xaxis.set_major_locator(mticker.MaxNLocator(nbins=6))
     ax.set_xlabel(r"$\lambda$ [$\mu$m]", fontsize=9)
     ax.set_ylabel(r"$T(\lambda)$ / max", fontsize=9)
     ax.set_title("Filter profiles", fontsize=10)
-    ax.legend(fontsize=7, ncol=2, frameon=False)
     ax.grid(alpha=0.2)
     ax.tick_params(labelsize=8)
 
