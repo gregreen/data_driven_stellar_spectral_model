@@ -1,0 +1,411 @@
+# stellar_spectral_model
+
+An empirical forward model of stellar spectra.
+
+The model describes **one** underlying, moderately high-resolution spectrum and
+then attaches a small module per observable that maps that spectrum into the
+observable's own space and returns a likelihood.  A star's flux is a function of
+four stellar parameters, its distance, and two dust parameters:
+
+$$
+\ln f_\lambda(\lambda \mid \theta, \ln r, E, \xi)
+  = \ln F_\lambda(\lambda \mid \theta)
+  - 2\ln\!\left(\frac{r}{1\ \mathrm{kpc}}\right)
+  - A(\lambda \mid E, \xi),
+\qquad
+A(\lambda \mid E,\xi) = E\,R(\lambda\mid\xi),
+$$
+
+$$
+R(\lambda \mid \xi) = \exp\!\big[\ln R_0(\lambda) + \xi\,\Delta\ln R(\lambda)\big].
+$$
+
+* $\theta = \big(5\ln(T_\mathrm{eff}/5000\,\mathrm{K}),\ [\mathrm{Fe/H}],\ \log g,\ [\alpha/\mathrm{Fe}]\big)$
+  is the stellar type.  The order is frozen (`ssm.config.PARAM_NAMES`).
+* $\ln F_\lambda(\lambda\mid\theta)$ is the **intrinsic** log flux density at a
+  distance of 1 kpc, in units of $10^{-18}\ \mathrm{W\,m^{-2}\,nm^{-1}}$.  It is
+  produced by a small residual MLP (a ResNet) that takes the four-parameter
+  vector and emits one number per model wavelength.
+* $r$ is the distance in kpc, so a parallax of 1 mas is $\ln r = 0$.
+* $E$ is a scalar extinction amount in *nepers* at the reference wavelength
+  (5500 Å); $R$ is normalised to $R(5500\,\text{\AA}) = 1$, so $E$ and the
+  overall scale of $R_0$ cannot trade off against each other.  $E$ is similar in
+  spirit to $E(B-V)$ but is not the same quantity: it is a natural-log
+  attenuation, not a magnitude difference.
+* $\xi$ controls the *shape* of the extinction curve within a one-parameter
+  family, as in Zhang & Green (2025, *Science*).  $\Delta\ln R$ is initialised to
+  a smooth tilt rather than to zero so that $\xi$ has a gradient from step one.
+
+Each star also carries the Gaia parallax as an observable, predicted as
+$\varpi\,[\mathrm{mas}] = \varpi_0 + 1/r\,[\mathrm{kpc}]$ with a learned global
+zero point $\varpi_0$.
+
+## Relationship to the previous papers
+
+This project continues a series:
+
+1. **Green et al. (2021), "Data-Driven Stellar Models"** — learned absolute
+   magnitudes and a reddening vector from photometry, with a neural network for
+   the stellar model and a strongly regularised extinction vector.
+2. **Zhang, Green & Rix (2023), "Parameters of 220 million stars from Gaia
+   BP/RP spectra"** — the same idea applied to XP spectra, with a full
+   coefficient covariance and latent per-star parameters.
+3. **Zhang & Green (2025, Science)** — let the *shape* of the extinction curve
+   vary through a single parameter $\xi$, trained on the subset of Gaia XP
+   sources with high-resolution spectroscopic parameters.
+
+What is new here:
+
+* **The spectrum is modelled once, at higher resolution, and every survey is a
+  projection of it.**  The previous papers baked the observable grid into the
+  model output (61 XP wavelengths plus five photometric bands).  Here the
+  network emits the underlying spectrum, and each survey module integrates it
+  against its own response.  Adding a survey does not change the spectrum
+  model.
+* **Calibration is explicit.**  Gaia BP/RP get a learned zero point; every
+  photometric band gets a zero point *and* a low-order multiplicative
+  correction to its filter curve.  This is how the model absorbs filter-response
+  errors instead of folding them into the stellar parameters.
+* **The priors on $\theta$ come from the `merge_coordinates` harmonized
+  catalog**, a joint fit of twenty spectroscopic catalogs.  The catalog's full
+  4×4 covariance is used, and during training $\theta$ is a latent parameter with
+  that covariance as its prior.
+
+## Repository layout
+
+```
+ssm/
+  config.py        paths, frozen parameter/band orders, units, ModelConfig
+  io.py            minimal nested-dict <-> HDF5 helpers
+  tap.py           cached pyvo TAP client, block queries, upload tables
+  priors.py        sample the harmonized catalog + GAVO Gaia positions/parallax
+  registry.py      FROZEN survey order and band order
+  surveys/
+    base.py        SurveySpec / BandSpec + the AB conversion helpers
+    sdss.py        SDSS DR16 ugriz (GAVO TAP)
+    panstarrs.py   Pan-STARRS1 grizy (GAVO gps1.main)
+    twomass.py     2MASS JHKs (IRSA TAP)
+    unwise.py      unWISE W1/W2 (IRSA TAP)
+  prepare.py       the generic download -> crossmatch -> table driver
+  filters.py       SVO filter download, band integration, band calibration
+  extinction.py    CCM89 initialisation, R(lambda|xi)
+  network.py       ResNet, blackbody initialisation, pytree helpers
+  model.py         GlobalParams and the forward model
+  latent.py        per-star residual stack and the Gauss-Newton solve
+  observables/
+    base.py        the observable contract
+    photometry.py  one magnitude per band
+    parallax.py    Gaia parallax
+    gaia_xp.py     contract + notes (not implemented)
+    euclid.py      contract + notes (not implemented)
+  dataset.py       joint dense observation table + whitening of the theta prior
+  train.py         interlaced Adam / Gauss-Newton loop
+  plots.py         diagnostics
+  cli.py           `ssm ...`
+data/
+  priors/harmonized_catalog.h5   copy of the merge_coordinates output (~1 GB)
+  priors/priors.h5               sampled stars with positions and parallaxes
+  raw/<survey>/                  cached TAP downloads (never tracked)
+  interim/tap/                   query cache, one FITS file per query hash
+  training/<survey>/<survey>.h5  prepared per-survey tables
+  filters/filters.h5             filter curves on the model grid
+  observations.h5                the joint training table
+models/<run>/                    config.json, params.npz, latents.npz, history
+notes/                           derivations and design notes
+PLAN.md                          the build plan and current status
+```
+
+Two orders are **frozen** because they are baked into on-disk files and trained
+checkpoints:
+
+* `registry.SURVEYS` — the survey index;
+* `registry.all_bands()` — the band index.  The same array index selects the
+  column of `obs/mag` and the filter in `filters.h5`.
+
+Append, never insert.
+
+## Quick start
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -e .
+
+# 1. a small training sample (300 stars) with Gaia positions from GAVO
+ssm prepare-priors --n-stars 300 --block-size 200
+
+# 2. filter curves from the SVO Filter Profile Service
+ssm download-filters
+
+# 3. download and crossmatch surveys against that sample
+ssm prepare sdss
+ssm prepare twomass
+ssm prepare panstarrs
+ssm prepare unwise
+
+# 4. assemble the joint table
+ssm build-observations
+
+# 5. a tiny end-to-end fit
+ssm train --run-name debug --tiny
+```
+
+`ssm info` prints what exists on disk, and `ssm smoke-test` runs steps 1–5 on a
+handful of stars (useful as a first check after checkout).
+
+## Data flow
+
+### Stage 1 — `prepare-priors`
+
+`data/priors/harmonized_catalog.h5` holds one row per Gaia DR3 source with
+`params_est`, `params_cov`, `params_measured` and `params_source`, but **no
+positions**.  `ssm prepare-priors`:
+
+1. samples `n_stars` row indices from the catalog;
+2. queries GAVO's `gaia.dr3lite` table **in blocks of source ids**
+   (`WHERE source_id IN (...)`; 500 ids per query works well);
+3. attaches `ra`, `dec`, parallax, and integrated G/BP/RP magnitudes;
+4. writes `data/priors/priors.h5` with the floored covariance
+   `cov_x + diag(ERROR_FLOORS²)`.
+
+The Gaia Science Archive is down while DR4 is being released, so GAVO is the
+default provider.  `ssm.tap` keeps `GAIA_ARCHIVE` and `GAIA_MIRROR` so switching
+is a one-line change.
+
+We never query a sky region: a block of training stars is always the driver.
+This keeps the volume of a survey download proportional to the training set
+rather than to the survey.
+
+### Stage 2 — `prepare <survey>`
+
+For each block of training stars (`prepare.SURVEYS`, `--block-size`):
+
+* if the survey table carries a Gaia DR3 id (`SurveySpec.gaia_id_col`), query
+  `WHERE source_id IN (...)` and match by id;
+* otherwise **upload** the block's `(sid, ra, dec, radius)` table and let the
+  service do a positional join:
+  `CONTAINS(POINT('ICRS', t.ra, t.dec), CIRCLE('ICRS', p.ra, p.dec, p.radius)) = 1`.
+
+The upload echoes `p.sid`, so the association is already known when the rows
+come back; the client only keeps the **nearest** match per star inside the
+tolerance, applies the survey's quality cuts, and converts to AB magnitudes.
+
+Output: `data/training/<survey>/<survey>.h5` with
+`star_index, ra, dec, sep_arcsec, mag_<band>, err_<band>` and a sidecar
+`<survey>.json` (counts, query provenance, reference).
+
+### Stage 3 — `download-filters`
+
+For every registered band, `astroquery.svo_fps.SvoFps` fetches the SVO
+transmission curve, which is resampled onto the model grid and stored in
+`data/filters/filters.h5` together with pivot wavelengths and characteristic
+widths.  The model grid is defined by this file: the network emits one number
+per filter-bank bin.
+
+### Stage 4 — `build-observations`
+
+`data/observations.h5` contains
+
+* `star/*` — source id, positions, `prior_mean` (4), `prior_cov` (4×4),
+  `prior_chol` (4×4 lower Cholesky of the prior precision), parallax and its
+  error, a `use_parallax` mask;
+* `obs/mag`, `obs/mag_err`, `obs/mask` — dense `(n_star, n_band)` arrays;
+* `bands/*` — the frozen band order and SVO ids.
+
+Gaia G/BP/RP are attached here directly from the prior table (the same GAVO
+query fetched them), so there is no separate Gaia photometry download.
+
+### Stage 5 — `train`
+
+See *Training* below.
+
+## The survey contract
+
+A new survey is one module in `ssm/surveys/` plus one line in
+`ssm/registry.py`.  The module declares a `SurveySpec` and, optionally, `cuts`
+and `band_values`:
+
+```python
+SPEC = SurveySpec(
+    key="desi",
+    label="DESI (DR1)",
+    tap_url="https://dc.g-vo.org/tap",
+    tap_table="desi_dr1.photometry",
+    bands=(BandSpec("g", "BASS/DESI.g", "g_mag", "g_err"), ...),
+    ra_col="ra", dec_col="dec",
+    gaia_id_col="source_id",       # omit if absent -> positional upload join
+    max_separation_arcsec=1.0,
+    where="t.flux_g > 0",          # server-side quality cuts
+    extra_columns=("flags",),
+    reference="DESI Collaboration 2024",
+)
+```
+
+What the driver guarantees:
+
+* the ADQL is built for you (`prepare.positional_adql` / `gaia_id_adql`);
+* the crossmatch, including the nearest-match rule and the separation cut;
+* AB conversion for magnitudes or nanomaggie fluxes (`surveys.base.to_band_values`);
+* HDF5 output, provenance, and the observation-table join.
+
+What the module must guarantee:
+
+* the band list is in a fixed order and every `svo_id` exists in SVO;
+* `cuts(raw, spec)` returns a boolean mask for quality flags that ADQL cannot
+  express;
+* its magnitudes are on the AB system (apply a Vega offset if needed).
+
+## The observable contract
+
+Any observable answers one question: *what is the whitened residual, and what is
+its Jacobian with respect to the seven latent parameters?*
+
+```python
+def residual(gp, latent, data) -> array  # C^{-1/2} (data - prediction)
+```
+
+The Gauss-Newton solver differentiates `residual` with `jax.jacfwd`; it never
+needs a hand-written derivative.  `ssm/latent.py` stacks the residuals of all
+observables, so a new observable is *one more concatenated block*:
+
+```python
+r = concat([r_phot, r_parallax, r_theta_prior, r_xi_prior])
+```
+
+Observables that carry a non-diagonal covariance (Gaia XP, Euclid) return
+`L (data - prediction)` with `L^T L = C^{-1}`.  The placeholders
+`observables/gaia_xp.py` and `observables/euclid.py` describe the intended
+implementation; the XP route is to project the model spectrum onto the 55 + 55
+Hermite coefficients with the GaiaXPy basis functions and to use the archive's
+full coefficient covariance.
+
+## Photometric calibration
+
+For a band with response $T(\lambda)$ and pivot wavelength $\lambda_p$,
+
+$$
+T'(\lambda) = T(\lambda)\,\exp\!\big[a\,x + c\,x^2\big],
+\qquad x = \frac{\lambda - \lambda_p}{\Delta\lambda},
+$$
+
+$$
+m_\mathrm{AB} = -2.5\log_{10}
+  \frac{\int f_\lambda\,T'(\lambda)\,\lambda\,d\lambda}
+       {\int T'(\lambda)\,\lambda\,d\lambda}
+  \;+\; K(\lambda_p) \;+\; z_b .
+$$
+
+The band integral is a weighted sum over the model bins and is evaluated with
+`logsumexp` (the spectrum spans ten orders of magnitude between 3000 Å and
+5.5 µm).  `a` and `c` are zero-centred with narrow priors (0.05 in $\ln T$);
+`z_b` is a magnitude zero point with a 0.02 mag prior.  There is deliberately no
+constant term in the shape correction: it would be exactly degenerate with
+$z_b$.
+
+## Training
+
+The global parameters (network weights, $\ln R_0$, $\Delta\ln R$, per-band
+$z_b,a,c$, the parallax zero point) are trained with Adam.  The per-star
+parameters $u=(\theta,\ln r,\ln E,\xi)$ are solved with Gauss-Newton.  Both are
+interlaced inside every batch:
+
+1. **Per-star solve.**  With the global parameters fixed,
+   $$
+   A = J^\top J + \lambda\,\mathrm{diag}(\overline{\mathrm{diag}\,J^\top J}),
+   \qquad
+   b = J^\top r,
+   \qquad
+   \delta = A^{-1}b,
+   $$
+   and $u \leftarrow u + \tau\,\mathrm{clip}(\delta, \pm\Delta)$.
+   `J = ∂r/∂u` is the Jacobian of the *whitened* residual, so `JᵀJ` is already
+   the Fisher matrix.  The ridge is diagonal on purpose: a parameter no survey
+   constrains has a flat direction, and the ridge sends the step to zero there.
+2. **Global step.**  One Adam step on
+   $$
+   \mathcal{L} = \Big\langle \tfrac12 \textstyle\sum_i r_i^2 \Big\rangle
+   + \mathcal{L}_\mathrm{reg},
+   $$
+   with the per-star values held fixed.
+
+The prior on $\theta$ enters the residual stack as
+$\|L^\top(\theta - m)\|^2$ with $LL^\top = C_\mathrm{prior}^{-1}$, and `LL^T`
+is precomputed once per star in `dataset.py`.
+
+The prior on $E$ is a log-normal, $\ln E \sim N(\ln 0.1, 0.8^2)$
+(`e_prior_ln_mean`, `e_prior_ln_sigma`); a 3-D dust map should replace it.
+A flat prior on $E\ge0$ looks
+harmless but is not: in the variable $\ln E$ it contributes $-\ln E$ to
+$-\ln p$, a constant gradient of $-1$ with no restoring force.  Any star the
+model cannot fit then inflates its $E$ without bound and drags the global
+extinction curve along.  The log-normal bounds $E$ around $0.1$ nepers without saying much about the
+dusty stars.
+
+*Diagnostic:* on a small or under-trained model, $E$ absorbs any spectral-shape
+error the network has not yet learned (a blackbody is bluer than a real star, so
+the fit reddens it).  Watch the median $E$ against the prior: if it sits several
+sigma away, the intrinsic spectrum is not converged yet.
+
+Rotation, binarity and other model errors are not handled beyond the Gaussian
+likelihood; a Student-t data term is the natural next extension and mirrors the
+sister project.
+
+## Conventions and gotchas
+
+* **Flux units.**  `ln f_λ` is the natural log of $f_\lambda$ in
+  $10^{-18}\ \mathrm{W\,m^{-2}\,nm^{-1}}$.  In cgs that is
+  $10^{-16}\ \mathrm{erg\,s^{-1}\,cm^{-2}\,\AA^{-1}}$.  `filters.ab_magnitude`
+  converts between the two and is unit-tested against a flat spectrum.
+* **$E$ is in nepers, not magnitudes.**  $A = E R$ is a log-flux attenuation.
+  A factor of $1/0.921$ converts an $E$ at 5500 Å to a $V$-band magnitude, but
+  no such conversion is applied anywhere: the model is defined in log flux.
+* **The model grid is owned by the filter bank.**  `train` and `predict` build
+  their `WavelengthGrid` from `filters.h5`, not from `ModelConfig`, so a change
+  to `resolving_power` requires rebuilding the filters.
+* **Unmeasured parameters.**  The harmonized catalog stores unmeasured axes with
+  $\sigma = 10^9$; after adding `ERROR_FLOORS` the prior precision is ~1e-18,
+  so they drop out of the quadratic form without a mask.
+* **Caching.**  TAP queries are cached by hash of service + ADQL + upload
+  contents.  A failed run cannot silently change the training set; use
+  `--force` to refetch.
+* **Band order.**  Never reorder `registry.all_bands()`; the band index is a
+  column index in `observations.h5`.
+
+## Current status
+
+Working end to end:
+
+* prior sample + Gaia positions/parallax/photometry (GAVO, block queries);
+* SVO filter bank (18 bands over 3000–55000 Å);
+* SDSS, Pan-STARRS1, 2MASS and unWISE preparation via TAP, with both the
+  Gaia-id and the upload-join crossmatch paths;
+* joint observation table and the intrinsic-spectrum network;
+* Gauss-Newton per-star solve and the interlaced Adam trainer;
+* `predict` for a set of stellar parameters.
+
+Not yet implemented:
+
+* Gaia BP/RP spectra (`observables/gaia_xp.py` has the full design);
+* Euclid NISP spectra (`observables/euclid.py`);
+* J-PLUS, DECaPS2, VVV, and the remaining photometric surveys (each is one
+  module — see the contract);
+* Student-t likelihoods and per-survey systematic terms;
+* checkpoint/resume and multi-GPU sharding;
+* posterior sampling / error propagation through the Fisher matrix.
+
+## Environment
+
+Python 3.9, JAX 0.4.30 on CPU by default.  The machine has an A100; install
+`jax[cuda12]` to use it (the code is device-agnostic).  TensorFlow is not used:
+JAX gives cheap forward-mode Jacobians of a 7-parameter latent and
+`vmap` over star blocks, which is exactly what the Gauss-Newton step needs.
+
+## References
+
+* Green, Rix, Tschesche, Finkbeiner, Zucker, Schlafly, Rybizki, Rix (2021),
+  *Data-Driven Stellar Models*, ApJ 907, 57.  arXiv:2006.16258.
+* Zhang, Green & Rix (2023), *Parameters of 220 million stars from Gaia BP/RP
+  spectra*, MNRAS 524, 1855.  arXiv:2303.03420.
+* Zhang & Green (2025), *Three-dimensional maps of the interstellar dust
+  extinction curve within the Milky Way galaxy*, Science 387, 1209.
+  arXiv:2407.14594.

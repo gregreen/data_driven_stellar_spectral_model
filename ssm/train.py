@@ -1,0 +1,299 @@
+"""Training: Adam on the global parameters, interlaced Gauss-Newton on the stars.
+
+This is the coordinate-descent scheme of the sister project, applied to the
+forward model:
+
+1. every batch first has its per-star parameters solved (a few Gauss-Newton
+   steps, with the global parameters held fixed), then
+2. the global parameters take one Adam step on the same batch, with the
+   per-star values held fixed.
+
+Splitting the two keeps the map from training against latent values that are
+about to move, and keeps the 7x7 Jacobian solve outside the tape that
+differentiates the network.
+
+The global loss is the mean negative log posterior over the batch plus
+regularisation:
+
+* an L2 penalty on the network weights (a Gaussian prior),
+* smoothness and a weak pull to CCM89 on ``ln R0``,
+* a penalty on ``dln R`` so the family of curves stays close together,
+* Gaussian priors on the per-band zero points and filter-shape coefficients,
+* a Gaussian prior on the parallax zero point.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+
+from . import registry
+from .config import MODELS_DIR, ModelConfig, PLOT_DIR, WavelengthGrid
+from .dataset import load_observations
+from .filters import BandSet, load_band_set
+from .latent import batch_neg_log_post, solve_batch, star_residual
+from .model import GlobalParams, init_global, initial_latent
+from .network import l2_penalty
+
+log = logging.getLogger(__name__)
+
+OBS_KEYS = (
+    "mag",
+    "mag_err",
+    "mask",
+    "parallax",
+    "parallax_error",
+    "use_parallax",
+    "prior_mean",
+    "prior_chol",
+)
+
+
+# ---------------------------------------------------------------------------
+# Loss
+# ---------------------------------------------------------------------------
+def regularization(gp: GlobalParams, cfg: ModelConfig, ln_r0_init):
+    reg = cfg.l2_net * l2_penalty(gp.net)
+    reg = reg + cfg.l2_ln_r0 * jnp.mean((gp.ln_r0 - ln_r0_init) ** 2)
+    reg = reg + cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
+    reg = reg + cfg.l2_dln_r * jnp.mean(gp.dln_r**2)
+    reg = reg + 0.5 * jnp.mean((gp.zp / cfg.sigma_zp) ** 2)
+    reg = reg + 0.5 * jnp.mean((gp.shape_a / cfg.sigma_shape) ** 2)
+    reg = reg + 0.5 * jnp.mean((gp.shape_c / cfg.sigma_shape) ** 2)
+    reg = reg + 0.5 * (gp.parallax_zp / cfg.sigma_parallax_zp) ** 2
+    return reg
+
+
+def make_optimizer(cfg: ModelConfig):
+    return optax.chain(
+        optax.clip_by_global_norm(cfg.grad_clip),
+        optax.adamw(
+            learning_rate=cfg.learning_rate, weight_decay=cfg.weight_decay
+        ),
+    )
+
+
+def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init):
+    optimizer = make_optimizer(cfg)
+
+    def global_loss(gp, u_batch, obs_batch, ln_r0_init):
+        r = jax.vmap(star_residual, in_axes=(None, 0, 0, None, None))(
+            gp, u_batch, obs_batch, cfg, bandset
+        )
+        data = 0.5 * jnp.mean(jnp.sum(r**2, axis=1))
+        return data + regularization(gp, cfg, ln_r0_init)
+
+    @jax.jit
+    def step(gp, opt_state, u_batch, obs_batch, ln_r0_init):
+        u_batch = solve_batch(gp, u_batch, obs_batch, cfg, bandset)
+        loss, grads = jax.value_and_grad(global_loss, argnums=0)(
+            gp, u_batch, obs_batch, ln_r0_init
+        )
+        updates, opt_state = optimizer.update(grads, opt_state, gp)
+        gp = optax.apply_updates(gp, updates)
+        return gp, opt_state, u_batch, loss
+
+    @jax.jit
+    def refit(gp, u_batch, obs_batch):
+        return solve_batch(gp, u_batch, obs_batch, cfg, bandset)
+
+    @jax.jit
+    def loss(gp, u_batch, obs_batch, ln_r0_init):
+        return global_loss(gp, u_batch, obs_batch, ln_r0_init)
+
+    return step, refit, loss
+
+
+# ---------------------------------------------------------------------------
+# Checkpointing
+# ---------------------------------------------------------------------------
+def save_global(path: Path, gp: GlobalParams) -> None:
+    leaves, _ = jax.tree_util.tree_flatten(gp)
+    arrays = {f"leaf_{i:03d}": np.asarray(leaf) for i, leaf in enumerate(leaves)}
+    np.savez(path, **arrays)
+
+
+def load_global(
+    path: Path, cfg: ModelConfig, bandset: BandSet, grid, key=None
+) -> GlobalParams:
+    if key is None:
+        key = jax.random.PRNGKey(0)
+    template = init_global(cfg, grid, bandset, key)
+    tleaves, treedef = jax.tree_util.tree_flatten(template)
+    data = np.load(path)
+    leaves = [data[f"leaf_{i:03d}"] for i in range(len(tleaves))]
+    return jax.tree_util.tree_unflatten(treedef, leaves)
+
+
+def calibrate_flux_scale(gp: GlobalParams, u_all, obs_all, bandset: BandSet, cfg: ModelConfig, max_stars: int = 4096) -> GlobalParams:
+    """Shift the network's output bias so that the initial flux scale matches.
+
+    The blackbody initialisation is a guess; the data pin the absolute flux.  A
+    single weighted mean of ``mag_obs - mag_pred`` over all observed bands gives
+    the best constant offset (the per-band zero points and the per-star
+    distances absorb the rest).
+    """
+    import dataclasses
+
+    from .model import latent_ln_f
+    from .observables.photometry import predicted_magnitudes
+
+    n = min(len(u_all), max_stars)
+    u = u_all[:n]
+    ln_f = jax.vmap(lambda uu: latent_ln_f(gp, uu, cfg, bandset.lam))(u)
+    m_pred = jax.vmap(
+        lambda f: predicted_magnitudes(gp, f, bandset)
+    )(ln_f)
+
+    mag = obs_all["mag"][:n]
+    err = obs_all["mag_err"][:n]
+    mask = obs_all["mask"][:n]
+    weight = jnp.where(mask, 1.0 / err**2, 0.0)
+    delta = jnp.where(mask, mag - m_pred, 0.0)
+    offset = jnp.sum(weight * delta) / jnp.maximum(jnp.sum(weight), 1e-30)
+    shift = -offset * jnp.log(10.0) / 2.5
+    log.info("initial flux-scale correction: %.2f mag", float(offset))
+    return dataclasses.replace(
+        gp,
+        net={
+            **gp.net,
+            "out": {**gp.net["out"], "b": gp.net["out"]["b"] + shift},
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Training loop
+# ---------------------------------------------------------------------------
+def train(
+    cfg: ModelConfig,
+    *,
+    run_name: str | None = None,
+    max_stars: int | None = None,
+    observations_path=None,
+    verbose: bool = True,
+) -> Path:
+    run_name = run_name or cfg.run_name
+    run_dir = MODELS_DIR / run_name
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    obs = load_observations(observations_path) if observations_path else load_observations()
+    bandset = load_band_set()
+    expected = registry.band_names()
+    if tuple(obs["band_names"]) != expected or tuple(bandset.names) != expected:
+        raise RuntimeError(
+            "the filter bank and the observation table disagree about the band "
+            "order; re-run `ssm download-filters` and `ssm build-observations`"
+        )
+
+    n_star = len(obs["source_id"])
+    if max_stars is not None and max_stars < n_star:
+        keep = np.random.default_rng(cfg.seed).choice(n_star, max_stars, replace=False)
+        keep.sort()
+        for key in list(obs):
+            if isinstance(obs[key], np.ndarray) and obs[key].shape[:1] == (n_star,):
+                obs[key] = obs[key][keep]
+        n_star = max_stars
+
+    rng = np.random.default_rng(cfg.seed)
+    order = rng.permutation(n_star)
+    n_val = max(1, int(cfg.validation_fraction * n_star)) if n_star > 1 else 0
+    val_idx = np.sort(order[:n_val])
+    train_idx = np.sort(order[n_val:])
+
+    # The filter bank fixes the model grid: the network emits one number per
+    # band-integration bin, so the two must not drift apart.
+    grid = WavelengthGrid(lam=bandset.lam, dlam=bandset.dlam)
+    gp = init_global(cfg, grid, bandset, jax.random.PRNGKey(cfg.seed))
+    ln_r0_init = gp.ln_r0
+
+    latent = initial_latent(obs["prior_mean"], obs["parallax"])
+    u_all = jnp.asarray(latent)
+
+    obs_all = {
+        key: jnp.asarray(obs[key])
+        for key in OBS_KEYS
+    }
+
+    gp = calibrate_flux_scale(gp, u_all, obs_all, bandset, cfg)
+
+    step, refit, loss_fn = make_functions(cfg, bandset, ln_r0_init)
+    opt_state = make_optimizer(cfg).init(gp)
+
+    def batch_obs(idx):
+        return {key: obs_all[key][idx] for key in OBS_KEYS}
+
+    history = []
+    log.info(
+        "training %d stars (%d validation) on %d bands for %d epochs",
+        len(train_idx),
+        len(val_idx),
+        bandset.n_band,
+        cfg.n_epochs,
+    )
+
+    for epoch in range(cfg.n_epochs):
+        t0 = time.time()
+        perm = rng.permutation(train_idx)
+        n_batch = len(perm) // cfg.batch_size
+        running = 0.0
+        for b in range(n_batch):
+            idx = jnp.asarray(perm[b * cfg.batch_size : (b + 1) * cfg.batch_size])
+            gp, opt_state, u_batch, value = step(gp, opt_state, u_all[idx], batch_obs(idx), ln_r0_init)
+            u_all = u_all.at[idx].set(u_batch)
+            running += float(value)
+
+        train_loss = running / max(n_batch, 1)
+        val_loss = float("nan")
+        if len(val_idx):
+            vidx = jnp.asarray(val_idx)
+            vobs = batch_obs(vidx)
+            u_val = refit(gp, u_all[vidx], vobs)
+            u_all = u_all.at[vidx].set(u_val)
+            val_loss = float(loss_fn(gp, u_val, vobs, ln_r0_init))
+
+        record = {
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_loss": val_loss,
+            "seconds": round(time.time() - t0, 2),
+            "learning_rate": float(cfg.learning_rate),
+        }
+        history.append(record)
+        if verbose:
+            log.info(
+                "epoch %3d  train %.4f  val %.4f  (%.1fs)",
+                epoch,
+                train_loss,
+                val_loss,
+                record["seconds"],
+            )
+
+    cfg.save(run_dir / "config.json")
+    save_global(run_dir / "params.npz", gp)
+    np.savez(
+        run_dir / "latents.npz",
+        latent=np.asarray(u_all),
+        source_id=obs["source_id"],
+        validation=np.isin(np.arange(n_star), val_idx),
+        wavelength=grid.lam,
+    )
+    with open(run_dir / "history.json", "w") as f:
+        json.dump(history, f, indent=2)
+
+    try:
+        from .plots import plot_training
+
+        plot_training(history, run_dir / "training_curve.png")
+    except Exception as exc:  # noqa: BLE001 - plotting must never fail a run
+        log.warning("could not plot training curve: %s", exc)
+
+    log.info("wrote %s", run_dir)
+    return run_dir

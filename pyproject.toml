@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stellar-spectral-model"
+version = "0.1.0"
+description = "An empirical forward model of stellar spectra"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy<2.1",
+    "scipy",
+    "astropy",
+    "h5py",
+    "matplotlib",
+    "pandas",
+    "pyvo",
+    "astroquery",
+    "pyyaml",
+    "tqdm",
+    "jax",
+    "optax",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+ssm = "ssm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ssm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

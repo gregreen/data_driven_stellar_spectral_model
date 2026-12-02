@@ -1,0 +1,71 @@
+"""The ordered registry of surveys and photometric bands.
+
+Two orders are frozen here and must never be changed without retraining:
+
+* the order of :data:`SURVEYS` (it is the survey index in diagnostics), and
+* the order of :func:`all_bands` (it is the *band index* in ``filters.h5`` and
+  in every observation table).
+
+Adding a survey appends to both; inserting renumbers everything.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Tuple
+
+from .surveys import panstarrs, sdss, twomass, unwise
+from .surveys.base import BandSpec, SurveySpec
+
+#: DO NOT REORDER.  Append only.
+SURVEYS: Tuple[SurveySpec, ...] = (
+    sdss.SPEC,
+    panstarrs.SPEC,
+    twomass.SPEC,
+    unwise.SPEC,
+)
+
+SURVEY_INDEX: Dict[str, int] = {spec.key: i for i, spec in enumerate(SURVEYS)}
+
+#: Gaia's integrated G/BP/RP magnitudes.  These are not downloaded separately:
+#: ``prepare-priors`` already fetches them from GAVO with the positions, and
+#: ``dataset.py`` attaches them as a survey called ``gaia``.
+GAIA_BANDS: Tuple[BandSpec, ...] = (
+    BandSpec("G", "GAIA/GAIA3.G"),
+    BandSpec("BP", "GAIA/GAIA3.Gbp"),
+    BandSpec("RP", "GAIA/GAIA3.Grp"),
+)
+
+
+def surveys() -> Dict[str, SurveySpec]:
+    return {spec.key: spec for spec in SURVEYS}
+
+
+def survey(key: str) -> SurveySpec:
+    try:
+        return surveys()[key]
+    except KeyError:
+        raise KeyError(
+            f"unknown survey {key!r}; known: {', '.join(surveys())}"
+        ) from None
+
+
+def all_bands() -> List[Tuple[str, str, str]]:
+    """``(survey, band, svo_id)`` in the frozen band order."""
+    bands: List[Tuple[str, str, str]] = []
+    for spec in SURVEYS:
+        for band in spec.bands:
+            bands.append((spec.key, band.name, band.svo_id))
+    for band in GAIA_BANDS:
+        bands.append(("gaia", band.name, band.svo_id))
+    return bands
+
+
+def band_names() -> Tuple[str, ...]:
+    return tuple(f"{survey}_{name}" for survey, name, _ in all_bands())
+
+
+def band_index() -> Dict[Tuple[str, str], int]:
+    return {
+        (survey, name): i
+        for i, (survey, name, _) in enumerate(all_bands())
+    }

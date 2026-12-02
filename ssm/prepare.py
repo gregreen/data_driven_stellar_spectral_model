@@ -1,0 +1,296 @@
+"""Download a survey and cross-match it to the training stars.
+
+This is the generic driver; the survey modules only supply metadata.  Two
+crossmatch routes exist, chosen by ``SurveySpec.gaia_id_col``:
+
+* **Gaia id available.**  The survey is queried in blocks of source ids
+  (``WHERE source_id IN (...)``) and rows are matched by id.
+* **No Gaia id.**  A standard TAP upload of the block's ``(sid, ra, dec,
+  radius)`` is joined server-side with
+  ``CONTAINS(POINT(...), CIRCLE(...))``.  The returned ``sid`` already carries
+  the association; we only keep the nearest match within the tolerance and
+  apply the survey's own quality cuts.
+
+Nothing here queries a sky region: the driver is always a block of training
+stars, which keeps the download proportional to the training set instead of to
+the survey.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from pathlib import Path
+from typing import Dict, List
+
+import numpy as np
+
+from . import io, registry
+from .config import PRIORS_PATH, survey_meta_path, survey_path
+from .priors import load_priors
+from .surveys.base import SurveySpec, default_cuts
+from .tap import TAPClient, position_upload
+
+log = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# ADQL construction
+# ---------------------------------------------------------------------------
+def positional_adql(spec: SurveySpec, upload: str = "priors") -> str:
+    cols = [
+        f"p.sid AS sid",
+        f"t.{spec.ra_col} AS ra",
+        f"t.{spec.dec_col} AS dec",
+    ]
+    cols += [f"t.{c} AS {c}" for c in spec.select_columns]
+    where = (
+        f"CONTAINS(POINT('ICRS', t.{spec.ra_col}, t.{spec.dec_col}), "
+        f"CIRCLE('ICRS', p.ra, p.dec, p.radius)) = 1"
+    )
+    if spec.where:
+        where += f" AND ({spec.where})"
+    return f"SELECT {', '.join(cols)} FROM {spec.tap_table} AS t, TAP_UPLOAD.{upload} AS p WHERE {where}"
+
+
+def gaia_id_adql(spec: SurveySpec, ids: np.ndarray) -> str:
+    id_list = ",".join(str(int(i)) for i in ids)
+    cols = [
+        f"t.{spec.gaia_id_col} AS gaia_id",
+        f"t.{spec.ra_col} AS ra",
+        f"t.{spec.dec_col} AS dec",
+    ]
+    cols += [f"t.{c} AS {c}" for c in spec.select_columns]
+    where = f"t.{spec.gaia_id_col} IN ({id_list})"
+    if spec.where:
+        where += f" AND ({spec.where})"
+    return f"SELECT {', '.join(cols)} FROM {spec.tap_table} AS t WHERE {where}"
+
+
+# ---------------------------------------------------------------------------
+# Table plumbing
+# ---------------------------------------------------------------------------
+def _plain(table) -> Dict[str, np.ndarray]:
+    """VOTable -> dict of plain numpy arrays (masked values become nan/'')."""
+    out: Dict[str, np.ndarray] = {}
+    for name in table.colnames:
+        col = table[name]
+        if isinstance(col, np.ma.MaskedArray):
+            if col.dtype.kind == "f":
+                col = col.filled(np.nan)
+            elif col.dtype.kind in "iu":
+                col = col.filled(0)
+            else:
+                col = col.filled("")
+        arr = np.asarray(col)
+        if arr.dtype.kind == "S":
+            arr = np.char.decode(arr)
+        out[name] = arr
+    return out
+
+
+def _stack(tables: List) -> Dict[str, np.ndarray]:
+    from astropy.table import vstack
+
+    rows = [_plain(t) for t in tables if len(t) > 0]
+    if not rows:
+        return {}
+    keys = set(rows[0])
+    for r in rows[1:]:
+        keys &= set(r)
+    return {k: np.concatenate([np.asarray(r[k]) for r in rows]) for k in keys}
+
+
+def _separation_arcsec(ra1, dec1, ra2, dec2):
+    from astropy.coordinates import angular_separation
+
+    return np.degrees(
+        angular_separation(
+            np.radians(ra1), np.radians(dec1), np.radians(ra2), np.radians(dec2)
+        )
+    ) * 3600.0
+
+
+def _nearest_per_star(star_index: np.ndarray, sep: np.ndarray) -> np.ndarray:
+    """Indices of the nearest row for every distinct ``star_index``."""
+    order = np.lexsort((sep, star_index))
+    sid = star_index[order]
+    first = np.r_[True, sid[1:] != sid[:-1]]
+    return order[first]
+
+
+# ---------------------------------------------------------------------------
+# The driver
+# ---------------------------------------------------------------------------
+def prepare_survey(
+    key: str,
+    *,
+    block_size: int = 500,
+    max_blocks: int | None = None,
+    force: bool = False,
+    priors_path: Path = PRIORS_PATH,
+) -> Path:
+    spec = registry.survey(key)
+    priors = load_priors(priors_path)
+    n_star = len(priors["source_id"])
+    client = TAPClient(spec.tap_url)
+
+    blocks = [
+        np.arange(i, min(i + block_size, n_star))
+        for i in range(0, n_star, block_size)
+    ]
+    if max_blocks is not None:
+        blocks = blocks[:max_blocks]
+
+    tables = []
+    for i, idx in enumerate(blocks):
+        log.info("%s block %d/%d (%d stars)", key, i + 1, len(blocks), len(idx))
+        if spec.gaia_id_col:
+            adql = gaia_id_adql(spec, priors["source_id"][idx])
+            table = client.query(adql, force=force)
+        else:
+            upload = position_upload(
+                idx,
+                priors["ra"][idx],
+                priors["dec"][idx],
+                spec.max_separation_arcsec / 3600.0,
+            )
+            adql = positional_adql(spec)
+            table = client.query(adql, uploads={"priors": upload}, force=force)
+        tables.append(table)
+
+    raw = _stack(tables)
+    n_downloaded = len(next(iter(raw.values()))) if raw else 0
+    log.info("%s: %d rows downloaded", key, n_downloaded)
+
+    if n_downloaded == 0:
+        raise RuntimeError(
+            f"survey {key!r} returned no rows; check the TAP service and the "
+            "quality cuts"
+        )
+
+    # --- associate rows with training stars ------------------------------
+    if spec.gaia_id_col:
+        gid = np.asarray(raw["gaia_id"], dtype=np.int64)
+        order = np.argsort(priors["source_id"])
+        sorted_ids = np.asarray(priors["source_id"])[order]
+        pos = np.clip(np.searchsorted(sorted_ids, gid), 0, len(sorted_ids) - 1)
+        valid = sorted_ids[pos] == gid
+        star_index = np.full(len(gid), -1, dtype=np.int64)
+        star_index[valid] = order[pos[valid]]
+        sep = np.where(valid, 0.0, np.inf)
+    else:
+        star_index = np.asarray(raw["sid"], dtype=np.int64)
+        sep = _separation_arcsec(
+            raw["ra"], raw["dec"], priors["ra"][star_index], priors["dec"][star_index]
+        )
+
+    keep = (
+        (star_index >= 0)
+        & np.isfinite(sep)
+        & (sep <= spec.max_separation_arcsec)
+        & np.asarray(spec_cuts(key)(raw, spec), dtype=bool)
+    )
+
+    # one row per star: the nearest match
+    sub = {"star_index": star_index[keep], "sep": sep[keep]}
+    sub_raw = {k: v[keep] for k, v in raw.items()}
+    nearest = _nearest_per_star(sub["star_index"], sub["sep"])
+    sub = {k: v[nearest] for k, v in sub.items()}
+    sub_raw = {k: v[nearest] for k, v in sub_raw.items()}
+
+    # --- photometry -------------------------------------------------------
+    values = spec_band_values(key)(sub_raw, spec)
+    out = {
+        "star_index": sub["star_index"],
+        "ra": np.asarray(sub_raw["ra"], dtype=np.float64),
+        "dec": np.asarray(sub_raw["dec"], dtype=np.float64),
+        "sep_arcsec": sub["sep"],
+    }
+    for band, (mag, err) in values.items():
+        good = np.isfinite(mag) & np.isfinite(err) & (err > 0)
+        out[f"mag_{band}"] = np.where(good, mag, np.nan)
+        out[f"err_{band}"] = np.where(good, err, np.nan)
+
+    path = survey_path(key)
+    io.write_h5(
+        path,
+        out,
+        attrs={
+            "key": key,
+            "label": spec.label,
+            "tap_url": spec.tap_url,
+            "tap_table": spec.tap_table,
+            "reference": spec.reference,
+            "n_downloaded": int(n_downloaded),
+            "n_matched": int(len(out["star_index"])),
+            "max_separation_arcsec": float(spec.max_separation_arcsec),
+            "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        },
+    )
+
+    meta = {
+        "key": key,
+        "label": spec.label,
+        "tap_url": spec.tap_url,
+        "tap_table": spec.tap_table,
+        "reference": spec.reference,
+        "where": spec.where,
+        "bands": [b.name for b in spec.bands],
+        "n_downloaded": int(n_downloaded),
+        "n_matched": int(len(out["star_index"])),
+        "n_unique_stars": int(len(np.unique(out["star_index"]))),
+        "median_sep_arcsec": (
+            float(np.median(out["sep_arcsec"])) if len(out["sep_arcsec"]) else None
+        ),
+        "complete_bands": {
+            band: int(
+                np.sum(
+                    np.isfinite(out[f"mag_{band}"]) & np.isfinite(out[f"err_{band}"])
+                )
+            )
+            for band in values
+        },
+    }
+    meta_path = survey_meta_path(key)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(meta_path, "w") as f:
+        json.dump(meta, f, indent=2)
+
+    log.info(
+        "%s: %d/%d stars matched (median separation %.2f arcsec)",
+        key,
+        meta["n_unique_stars"],
+        n_star,
+        meta["median_sep_arcsec"] or 0.0,
+    )
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Survey-module dispatch
+# ---------------------------------------------------------------------------
+def spec_cuts(key: str):
+    module = getattr(__import__(f"ssm.surveys.{key}", fromlist=["cuts"]), "cuts", None)
+    return module or default_cuts
+
+
+def spec_band_values(key: str):
+    from .surveys.base import to_band_values
+
+    module = __import__(f"ssm.surveys.{key}", fromlist=["band_values"])
+    return getattr(module, "band_values", to_band_values)
+
+
+def prepare_all(*, block_size: int = 500, max_blocks: int | None = None, force: bool = False):
+    out = {}
+    for spec in registry.SURVEYS:
+        try:
+            out[spec.key] = prepare_survey(
+                spec.key, block_size=block_size, max_blocks=max_blocks, force=force
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad survey must not stop the rest
+            log.error("survey %s failed: %s", spec.key, exc)
+            out[spec.key] = None
+    return out

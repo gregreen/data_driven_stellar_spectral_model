@@ -1,0 +1,253 @@
+"""Project-wide constants, paths and the model configuration.
+
+Nothing in here imports JAX: this module is safe to import from the data
+preparation code, which only needs numpy, astropy and h5py.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any, Dict, Tuple
+
+import numpy as np
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+PACKAGE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = PACKAGE_DIR.parent
+
+DATA_DIR = PROJECT_ROOT / "data"
+RAW_DIR = DATA_DIR / "raw"
+INTERIM_DIR = DATA_DIR / "interim"
+TRAINING_DIR = DATA_DIR / "training"
+FILTER_DIR = DATA_DIR / "filters"
+PRIORS_DIR = DATA_DIR / "priors"
+MODELS_DIR = PROJECT_ROOT / "models"
+PLOT_DIR = PROJECT_ROOT / "plots"
+
+#: The harmonized stellar-parameter catalog produced by ``merge_coordinates``
+#: (copied here so this project is self-contained).
+HARMONIZED_CATALOG = PRIORS_DIR / "harmonized_catalog.h5"
+#: The subset actually used for training, with positions and Gaia parallaxes.
+PRIORS_PATH = PRIORS_DIR / "priors.h5"
+#: The joint observation table assembled from every prepared survey.
+OBSERVATIONS_PATH = DATA_DIR / "observations.h5"
+#: The filter bank on the model wavelength grid.
+FILTERS_PATH = FILTER_DIR / "filters.h5"
+#: Cache for every TAP query (one FITS file per query hash).
+TAP_CACHE_DIR = INTERIM_DIR / "tap"
+
+
+def survey_dir(key: str) -> Path:
+    return TRAINING_DIR / key
+
+
+def survey_path(key: str) -> Path:
+    """``data/training/<key>/<key>.h5`` -- the prepared per-survey table."""
+    return survey_dir(key) / f"{key}.h5"
+
+
+def survey_meta_path(key: str) -> Path:
+    return survey_dir(key) / f"{key}.meta.json"
+
+
+def raw_dir(key: str) -> Path:
+    return RAW_DIR / key
+
+
+# ---------------------------------------------------------------------------
+# Stellar parameters -- the order is frozen
+# ---------------------------------------------------------------------------
+#: Same four parameters, same order, as the sister ``astrotune`` project.  The
+#: index of a parameter is part of every on-disk format.
+PARAM_NAMES: Tuple[str, ...] = (
+    "5 ln(Teff / 5000 K)",
+    "[Fe/H]",
+    "logg",
+    "[alpha/Fe]",
+)
+N_PARAMS = len(PARAM_NAMES)
+
+#: Error floors added in quadrature to the harmonized covariances.  These are
+#: *regularization*, not physics: they stop a catalog that quotes a nearly zero
+#: uncertainty from claiming infinite weight in the prior.
+ERROR_FLOORS = np.array([0.01, 0.01, 0.04, 0.02], dtype="f8")
+
+#: Photometric error floor, added in quadrature to every band's quoted sigma.
+#: Quoted errors reach 1e-4 mag for bright stars; without a floor a 1 mag
+#: initialization error contributes ~1e4 sigma and the first gradients overflow.
+PHOT_ERROR_FLOOR = 0.01
+
+#: The per-star latent vector.  The first four entries are theta; the rest are
+#: the parameters of the observation model.
+LATENT_NAMES: Tuple[str, ...] = (
+    "theta_0",
+    "theta_1",
+    "theta_2",
+    "theta_3",
+    "ln_r",
+    "ln_E",
+    "xi",
+)
+N_LATENT = len(LATENT_NAMES)
+
+# ---------------------------------------------------------------------------
+# Units
+# ---------------------------------------------------------------------------
+#: The spectrum is modelled in natural log of flux density, with flux measured
+#: in units of 1e-18 W / (m^2 nm).
+FLUX_UNIT_W_M2_NM = 1.0e-18
+#: The same unit in cgs: 1e-18 W/(m^2 nm) = 1e-16 erg/(s cm^2 Angstrom).
+FLUX_UNIT_ERG_S_CM2_AA = 1.0e-16
+
+C_ANGSTROM_PER_S = 2.99792458e18  # speed of light in Angstrom / s
+AB_ZERO_JY = 3631.0  # AB zero point
+JY_IN_CGS = 1.0e-23  # erg / (s cm^2 Hz)
+
+#: Reference wavelength at which the extinction curve is normalised to one.
+#: ``E`` is therefore the (natural-log) attenuation at this wavelength.
+EXTINCTION_REF_WAVELENGTH = 5500.0  # Angstrom
+
+# ---------------------------------------------------------------------------
+# Wavelength grid of the underlying model spectrum
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class WavelengthGrid:
+    """A log-spaced wavelength grid with bin widths.
+
+    ``lam`` holds the bin centres and ``dlam`` the bin widths; the widths sum to
+    ``lam[-1] - lam[0]`` and are used for every integral over wavelength.
+    """
+
+    lam: np.ndarray
+    dlam: np.ndarray
+
+    @classmethod
+    def logspace(
+        cls,
+        lam_min: float = 3000.0,
+        lam_max: float = 55000.0,
+        resolving_power: float = 300.0,
+    ) -> "WavelengthGrid":
+        n = max(2, int(np.ceil(resolving_power * np.log(lam_max / lam_min))) + 1)
+        lam = np.exp(np.linspace(np.log(lam_min), np.log(lam_max), n))
+        edges = np.empty(n + 1)
+        edges[1:-1] = np.sqrt(lam[:-1] * lam[1:])
+        # The first and last bins are half-width, so the bins cover exactly
+        # [lam_min, lam_max] and sum(dlam) == lam_max - lam_min.
+        edges[0] = lam[0]
+        edges[-1] = lam[-1]
+        return cls(lam=lam, dlam=np.diff(edges))
+
+    def __len__(self) -> int:
+        return len(self.lam)
+
+    @property
+    def lam_min(self) -> float:
+        return float(self.lam[0])
+
+    @property
+    def lam_max(self) -> float:
+        return float(self.lam[-1])
+
+
+# ---------------------------------------------------------------------------
+# Model / training configuration
+# ---------------------------------------------------------------------------
+@dataclass
+class ModelConfig:
+    """Everything that defines the model, serialised next to a trained run."""
+
+    # --- wavelength grid ---------------------------------------------------
+    #: The model must reach the WISE bands (4.6 um); the red limit is 5.5 um.
+    lam_min: float = 3000.0
+    lam_max: float = 55000.0
+    resolving_power: float = 300.0
+
+    # --- intrinsic spectrum network ---------------------------------------
+    width: int = 64
+    n_blocks: int = 2
+    activation: str = "gelu"
+    #: Fixed standardisation of the four theta inputs (logg has a large offset).
+    theta_mean: Tuple[float, float, float, float] = (0.0, 0.0, 4.0, 0.0)
+    theta_scale: Tuple[float, float, float, float] = (1.0, 0.5, 0.5, 0.2)
+
+    # --- latent priors -----------------------------------------------------
+    xi_scale: float = 1.0
+    #: Wide log-normal prior on E (nepers at 5500 A).  A flat prior on E has a
+    #: -ln E Jacobian whose gradient (-1) has no restoring force, so E runs
+    #: away for any star the model cannot fit; the log-normal bounds it without
+    #: imposing a meaningful preference on the dusty stars.
+    e_prior_ln_mean: float = -2.302585092994046  # ln(0.1)
+    e_prior_ln_sigma: float = 0.8
+
+    # --- Gauss-Newton solver for the per-star parameters --------------------
+    n_gn_steps: int = 3
+    gn_step: float = 1.0
+    gn_ridge: float = 1.0e-3
+    gn_trust: float = 0.5
+
+    # --- Adam on the global parameters -------------------------------------
+    # Adam's step is ~lr per coordinate regardless of the gradient scale, and
+    # the extinction curve is much stiffer than the network; 1e-3 was unstable.
+    learning_rate: float = 1.0e-4
+    grad_clip: float = 10.0
+    weight_decay: float = 1.0e-5
+    n_epochs: int = 20
+    batch_size: int = 128
+    seed: int = 0
+    validation_fraction: float = 0.125
+
+    # --- regularization -----------------------------------------------------
+    l2_net: float = 1.0e-5
+    l2_ln_r0: float = 1.0e-3
+    smooth_ln_r0: float = 1.0e-2
+    l2_dln_r: float = 1.0e-2
+    sigma_zp: float = 0.02
+    sigma_shape: float = 0.05
+    sigma_parallax_zp: float = 0.02
+
+    # --- bookkeeping --------------------------------------------------------
+    run_name: str = "debug"
+    notes: str = ""
+
+    def wavelength_grid(self) -> WavelengthGrid:
+        return WavelengthGrid.logspace(
+            self.lam_min, self.lam_max, self.resolving_power
+        )
+
+    # -- serialisation ------------------------------------------------------
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Dict[str, Any]) -> "ModelConfig":
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in known})
+
+    def save(self, path: Path) -> None:
+        import json
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    @classmethod
+    def load(cls, path: Path) -> "ModelConfig":
+        import json
+
+        with open(path) as f:
+            return cls.from_dict(json.load(f))
+
+
+#: Small preset used by ``ssm train --tiny`` and the test suite.
+TINY_CONFIG = dict(
+    resolving_power=100.0,
+    width=32,
+    n_blocks=1,
+    n_epochs=5,
+    batch_size=64,
+    n_gn_steps=2,
+)
