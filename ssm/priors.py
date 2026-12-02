@@ -16,6 +16,7 @@ import json
 import logging
 import time
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -121,6 +122,23 @@ def _prior_covariance(cov: np.ndarray, measured: np.ndarray) -> np.ndarray:
     return cov
 
 
+def sample_harmonized_ids(
+    n_stars: int, seed: int = 0, harmonized: Path = HARMONIZED_CATALOG
+) -> np.ndarray:
+    """``n_stars`` random DR3 source ids from the harmonized catalog.
+
+    The draw is without replacement and sorted, so a given ``(n_stars, seed)``
+    always gives the same stars -- that is what lets the XP download, the survey
+    photometry and the parallaxes share one sample.
+    """
+    ids = _read_harmonized_ids(harmonized)
+    rng = np.random.default_rng(seed)
+    n = int(min(n_stars, len(ids)))
+    coin = rng.choice(len(ids), size=n, replace=False)
+    coin.sort()
+    return np.asarray(ids[coin], dtype=np.int64)
+
+
 def build_priors(
     n_stars: int = 2000,
     block_size: int = 500,
@@ -130,6 +148,7 @@ def build_priors(
     harmonized: Path = HARMONIZED_CATALOG,
     n_plane: int = 0,
     plane_b_max: float = 2.0,
+    source_ids: Optional[np.ndarray] = None,
 ) -> Path:
     """Sample stars, attach Gaia positions/parallaxes, and write ``priors.h5``.
 
@@ -147,11 +166,23 @@ def build_priors(
     t0 = time.time()
     ids = _read_harmonized_ids(harmonized)
     rng = np.random.default_rng(seed)
-    # Plane stars are rare in the catalog, so the candidate pool is enlarged.
-    n_draw = min(n_stars + (6 * n_plane if n_plane else 0), len(ids))
-    coin = rng.choice(len(ids), size=n_draw, replace=False)
-    coin.sort()
-    sampled_ids = ids[coin]
+    if source_ids is not None:
+        # An explicit sample (e.g. the stars whose XP spectra were downloaded).
+        wanted = np.asarray(sorted({int(i) for i in source_ids}), dtype=np.int64)
+        coin = np.searchsorted(ids, wanted)
+        coin = np.clip(coin, 0, len(ids) - 1)
+        missing = ids[coin] != wanted
+        if missing.any():
+            log.warning("%d ids are not in the harmonized catalog", int(missing.sum()))
+        coin = coin[~missing]
+        n_draw = len(coin)
+        sampled_ids = ids[coin]
+    else:
+        # Plane stars are rare in the catalog, so the candidate pool is enlarged.
+        n_draw = min(n_stars + (6 * n_plane if n_plane else 0), len(ids))
+        coin = rng.choice(len(ids), size=n_draw, replace=False)
+        coin.sort()
+        sampled_ids = ids[coin]
 
     log.info("Querying Gaia for %d stars in blocks of %d", n_draw, block_size)
     gaia = _fetch_gaia(sampled_ids, block_size=block_size, force=force)

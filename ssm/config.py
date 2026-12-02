@@ -6,6 +6,7 @@ preparation code, which only needs numpy, astropy and h5py.
 
 from __future__ import annotations
 
+import os
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -31,7 +32,11 @@ PLOT_DIR = PROJECT_ROOT / "plots"
 #: (copied here so this project is self-contained).
 HARMONIZED_CATALOG = PRIORS_DIR / "harmonized_catalog.h5"
 #: The subset actually used for training, with positions and Gaia parallaxes.
-PRIORS_PATH = PRIORS_DIR / "priors.h5"
+#: ``$SSM_PRIORS`` points the whole pipeline at a different sample (for example
+#: the 16 384 stars of the XP run) without touching any code.
+PRIORS_PATH = Path(
+    os.environ.get("SSM_PRIORS", str(PRIORS_DIR / "priors.h5"))
+).expanduser()
 #: The joint observation table assembled from every prepared survey.
 OBSERVATIONS_PATH = DATA_DIR / "observations.h5"
 #: The filter bank on the model wavelength grid.
@@ -41,7 +46,14 @@ TAP_CACHE_DIR = INTERIM_DIR / "tap"
 
 
 def survey_dir(key: str) -> Path:
-    return TRAINING_DIR / key
+    """``data/training/<key>`` unless ``$SSM_TRAINING_DIR`` says otherwise.
+
+    The override exists so a second, larger sample (the 16 384 stars of the XP
+    run) can be prepared next to the original 3 246-star one instead of
+    overwriting it.
+    """
+    root = Path(os.environ.get("SSM_TRAINING_DIR", str(TRAINING_DIR))).expanduser()
+    return root / key
 
 
 def survey_path(key: str) -> Path:

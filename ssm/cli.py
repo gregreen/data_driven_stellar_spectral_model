@@ -80,6 +80,162 @@ def cmd_plot_filters(args):
     _write_filters_overview(load_band_set())
 
 
+def cmd_xp_projection(args):
+    """Build the BP/RP projection matrices with a Cartesian basis probe."""
+    from .xp_projection import (
+        build_projection,
+        model_wavelengths,
+        probe_wavelengths,
+    )
+
+    config_ = ModelConfig(
+        resolving_power=args.resolving_power
+        if args.resolving_power is not None
+        else ModelConfig().resolving_power
+    )
+    lam_model = model_wavelengths(config_)
+    sampling = probe_wavelengths(lam_model)
+    chunks = -(-len(sampling) // args.chunk_size)
+
+    if args.dry_run:
+        print(f"model grid   : {len(lam_model)} points, 1 column per point")
+        print(
+            f"probe window : {sampling[0]:.1f}-{sampling[-1]:.1f} nm, "
+            f"{len(sampling)} basis vectors (+ the zero spectrum)"
+        )
+        print(f"calls        : {chunks} x simulate(chunk_size={args.chunk_size})")
+        print("writes       : data/gaia_xp/{projection.npz,P_bp.npy,P_rp.npy}")
+        return
+
+    path = build_projection(
+        config=config_,
+        chunk_size=args.chunk_size,
+        force=args.force,
+    )
+    print(f"wrote {path}")
+
+
+def cmd_download_xp(args):
+    """Download Gaia BP/RP spectra, from the Gaia Archive or the AIP service."""
+    from .gaia_xp import SOURCE_ARCHIVE, SOURCE_AIP, download_xp, load_token
+    from .priors import load_priors, sample_harmonized_ids
+    from .config import RAW_DIR
+
+    if getattr(args, "ids_file", None):
+        loaded = np.load(args.ids_file)
+        ids = np.asarray(loaded[loaded.files[0]] if hasattr(loaded, "files") else loaded,
+                         dtype=np.int64)
+        print(f"{len(ids)} ids from {args.ids_file}")
+    elif args.sample is not None:
+        # A reproducible random draw from the harmonized catalog (DR3 ids).
+        ids = sample_harmonized_ids(args.sample, seed=args.seed)
+        print(f"sampled {len(ids)} stars from the harmonized catalog (seed {args.seed})")
+    else:
+        ids = load_priors()["source_id"]
+    if args.max_stars is not None:
+        ids = ids[: args.max_stars]
+    if args.shards > 1:
+        # Disjoint, deterministic slices: ``--shard k --shards n`` is independent
+        # of every other shard, so several processes can run side by side without
+        # sharing a Gaia session.
+        ids = ids[args.shard :: args.shards]
+        print(f"shard {args.shard}/{args.shards}: {len(ids)} stars")
+
+    out = Path(args.out) if args.out else (
+        RAW_DIR / "gaia_xp" / (f"xp_sample_{len(ids)}.h5" if args.sample else f"{args.release}.h5")
+    )
+    if args.shards > 1 and args.out is None:
+        out = out.with_name(f"{out.stem}_shard{args.shard}{out.suffix}")
+
+    if args.dry_run:
+        print(f"source       : {args.source}")
+        print(f"stars        : {len(ids)}")
+        print(f"blocks       : {-(-len(ids) // args.block_size)} x {args.block_size}")
+        print(f"output       : {out}")
+        if args.source == SOURCE_ARCHIVE:
+            print("steps        : gaiadr4.dr3_neighbourhood (DR3 -> DR4),")
+            print("               then MEAN_SPECTRUM_XP via DataLink")
+        else:
+            print("steps        : TAP job for the source ids, then the AIP delivery job")
+        return
+
+    kwargs = {}
+    if args.source == SOURCE_ARCHIVE:
+        kwargs = dict(source=SOURCE_ARCHIVE, map_ids=True, credentials=args.credentials)
+    else:
+        kwargs = dict(source=SOURCE_AIP, token=load_token(args.token))
+
+    path = download_xp(
+        ids,
+        release=args.release,
+        out=out,
+        max_rows=args.block_size,
+        force=args.force,
+        cancel_pending=args.cancel_pending,
+        **kwargs,
+    )
+    print(f"wrote {path}")
+
+
+def cmd_merge_xp(args):
+    """Merge parallel XP shards into one file."""
+    from glob import glob
+    from .gaia_xp import merge_xp_files
+
+    paths = sorted(glob(args.pattern))
+    if not paths:
+        raise SystemExit(f"no files match {args.pattern}")
+    print(f"merging {len(paths)} files")
+    path = merge_xp_files(paths, Path(args.out), force=args.force)
+    print(f"wrote {path}")
+
+
+def cmd_download_parallaxes(args):
+    """Fetch Gaia parallaxes (and errors) for the stars of an XP file."""
+    from .gaia_xp import SOURCE_ARCHIVE, GaiaArchive, load_xp
+    from . import io as ssm_io
+    from .config import RAW_DIR
+    import numpy as np
+
+    if getattr(args, "ids_file", None):
+        loaded = np.load(args.ids_file)
+        ids = np.asarray(
+            loaded[loaded.files[0]] if hasattr(loaded, "files") else loaded,
+            dtype=np.int64,
+        )
+    else:
+        xp = load_xp(Path(args.xp) if args.xp else None)
+        ids = np.asarray(xp["source_id"], dtype=np.int64)
+    out = Path(args.out) if args.out else RAW_DIR / "gaia_xp" / "parallaxes.h5"
+    if out.exists() and not args.force:
+        print(f"{out} exists; use --force to rebuild")
+        return
+
+    client = GaiaArchive(credentials=args.credentials)
+    pieces = []
+    for begin in range(0, len(ids), args.block_size):
+        block = ids[begin : begin + args.block_size]
+        table = client.parallaxes(block)
+        pieces.append(
+            {
+                "source_id": np.asarray(table["source_id"], dtype=np.int64),
+                "parallax": np.asarray(table["parallax"], dtype=float),
+                "parallax_error": np.asarray(table["parallax_error"], dtype=float),
+                "parallax_over_error": np.asarray(table["parallax_over_error"], dtype=float),
+                "ra": np.asarray(table["ra"], dtype=float),
+                "dec": np.asarray(table["dec"], dtype=float),
+                "phot_g_mean_mag": np.asarray(table["phot_g_mean_mag"], dtype=float),
+            }
+        )
+        print(f"parallaxes {min(begin + len(block), len(ids))}/{len(ids)}")
+
+    data = {key: np.concatenate([p[key] for p in pieces]) for key in pieces[0]}
+    ssm_io.write_h5(
+        out, data, attrs={"n_sources": int(len(data["source_id"])), "source": args.source}
+    )
+    print(f"wrote {out} ({len(data['source_id'])} stars)")
+
+
 def cmd_prepare(args):
     from .prepare import prepare_survey
 
@@ -279,6 +435,96 @@ def build_parser() -> argparse.ArgumentParser:
         "plot-filters", help="redraw plots/filters/overview.png from filters.h5"
     )
     sp.set_defaults(func=cmd_plot_filters)
+
+    sp = sub.add_parser(
+        "download-xp",
+        help="Gaia BP/RP mean spectra + covariance via the AIP DDS",
+    )
+    sp.add_argument("--release", default="gaiadr4")
+    sp.add_argument("--max-stars", type=int, default=None)
+    sp.add_argument(
+        "--source",
+        choices=["archive", "aip"],
+        default="archive",
+        help="Gaia Archive (account, DR3->DR4 mapping) or the AIP service (token)",
+    )
+    sp.add_argument(
+        "--sample",
+        type=int,
+        default=None,
+        help="draw this many stars at random from the harmonized catalog",
+    )
+    sp.add_argument("--seed", type=int, default=0, help="seed for --sample")
+    sp.add_argument("--shard", type=int, default=0, help="this shard's index")
+    sp.add_argument("--shards", type=int, default=1, help="split the sample into this many shards")
+    sp.add_argument("--out", type=str, default=None, help="output HDF5 path")
+    sp.add_argument(
+        "--ids-file",
+        type=str,
+        default=None,
+        help=".npy/.npz of DR4 source ids to download instead of sampling",
+    )
+    sp.add_argument(
+        "--credentials", type=str, default=None, help="path to the archive credential file"
+    )
+    sp.add_argument(
+        "--block-size",
+        type=int,
+        default=1000,
+        help="sources per DDS request (the service caps this at 1000)",
+    )
+    sp.add_argument("--token", type=str, default=None, help="path to the AIP token")
+    sp.add_argument(
+        "--dry-run", action="store_true", help="print the DDS request and exit"
+    )
+    sp.add_argument(
+        "--cancel-pending",
+        action="store_true",
+        help="abort this account's unfinished TAP jobs first (they hold one of "
+        "the archive's ten connections each)",
+    )
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_download_xp)
+
+    sp = sub.add_parser("merge-xp", help="merge parallel download-xp shards")
+    sp.add_argument("--pattern", required=True, help="glob of shard files")
+    sp.add_argument("--out", required=True)
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_merge_xp)
+
+    sp = sub.add_parser(
+        "download-parallaxes",
+        help="Gaia parallaxes and their errors for the stars of an XP file",
+    )
+    sp.add_argument("--xp", type=str, default=None, help="XP HDF5 to take the source ids from")
+    sp.add_argument("--ids-file", type=str, default=None, help=".npy of DR4 ids instead")
+    sp.add_argument("--out", type=str, default=None)
+    sp.add_argument("--block-size", type=int, default=500)
+    sp.add_argument("--credentials", type=str, default=None)
+    sp.add_argument("--force", action="store_true")
+    sp.set_defaults(func=cmd_download_parallaxes, source="archive")
+
+    sp = sub.add_parser(
+        "xp-projection",
+        help="build the BP/RP projection matrices with a Cartesian basis probe",
+    )
+    sp.add_argument(
+        "--resolving-power",
+        type=float,
+        default=None,
+        help="model R; must match the grid the network is evaluated on",
+    )
+    sp.add_argument(
+        "--chunk-size",
+        type=int,
+        default=100,
+        help="basis vectors per simulator call",
+    )
+    sp.add_argument(
+        "--dry-run", action="store_true", help="print the probe plan and exit"
+    )
+    sp.add_argument("--force", action="store_true", help="ignore the probe cache")
+    sp.set_defaults(func=cmd_xp_projection)
 
     sp = sub.add_parser("prepare", help="download and crossmatch one survey")
     sp.add_argument("key", choices=[s.key for s in registry.SURVEYS])
