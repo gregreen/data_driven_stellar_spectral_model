@@ -34,3 +34,6 @@ include = ["ssm*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: needs GaiaXPy and the built XP projection matrices",
+]

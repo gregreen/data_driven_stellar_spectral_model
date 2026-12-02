@@ -1,17 +1,21 @@
-# Pinned to the versions verified in .venv (Python 3.9, CPU).
-numpy==1.26.4
-scipy==1.16.3
-astropy==6.0.1
-h5py==3.14.0
-matplotlib==3.10.9
-pandas==2.3.3
-pyvo==1.8.1
-astroquery==0.4.11
-PyYAML==6.0.3
-tqdm==4.68.0
-jax==0.4.30
-optax==0.2.4
-pytest==8.4.2
+# Pinned to the versions verified in .venv (Python 3.12, CPU).
+# GaiaXPy 3 needs Python >= 3.11, so the venv moved to 3.12 on 2026-12-02; the
+# previous 3.9 environment is parked at .venv-py39.bak.
+numpy==2.0.2
+scipy==1.18.1
+astropy==8.0.3
+h5py==3.16.0
+matplotlib==3.11.2
+pandas==3.1.2
+pyvo==1.10.0
+astroquery==0.4.12
+PyYAML==6.0.4
+tqdm==4.70.1
+jax==0.10.2
+optax==0.2.9
+pytest==9.2.0
 
-# Optional, for the Gaia XP observable (not yet implemented):
-# gaiaxpy
+# Only `ssm xp-projection` needs GaiaXPy: it probes the simulator that maps a
+# sampled spectrum to BP/RP coefficients.  The matrices it writes are cached in
+# data/gaia_xp/, so a training run does not import it.
+GaiaXPy @ git+https://github.com/gaia-dpci/GaiaXPy.git

@@ -11,6 +11,7 @@ dist/
 # Virtual environment
 .venv/
 .venv/*
+.venv-*/
 venv/
 
 # Large / generated data.  The harmonized catalog is ~1 GB and is copied in
@@ -18,11 +19,14 @@ venv/
 data/raw/
 data/interim/
 data/training/
+data/training_*/
 data/filters/
 data/priors/*.h5
 data/priors/*.json
 data/observations.h5
 data/observations.json
+data/gaia_xp/
+data/secrets/
 models/
 plots/
 *.vot
