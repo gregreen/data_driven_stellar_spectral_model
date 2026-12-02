@@ -58,43 +58,76 @@ def _ab_magnitudes(values: np.ndarray, band) -> np.ndarray:
     return out
 
 
-def _sky_panel(ax, ra, dec, LogNorm) -> None:
-    lon = ((np.asarray(ra) + 180.0) % 360.0) - 180.0
-    lat = np.asarray(dec)
-    good = np.isfinite(lon) & np.isfinite(lat)
-    lon, lat = lon[good], lat[good]
+def _galactic_xy(ra, dec):
+    """Galactic longitude/latitude plus the Mollweide x coordinate.
 
-    if len(lon) < 500:
+    Surveys probe very different parts of the sky (DECaPS2 the southern
+    Galactic plane, J-PLUS the northern extragalactic sky), so the panel is
+    drawn in Galactic coordinates, where the plane is a horizontal line and the
+    bulge sits at the centre.  ``x = -l`` puts l = 0 in the middle and lets l
+    increase to the left, the usual orientation of a Galactic map.
+    """
+    from astropy.coordinates import SkyCoord
+
+    ra = np.asarray(ra, dtype=float)
+    dec = np.asarray(dec, dtype=float)
+    lon = np.full(ra.shape, np.nan)
+    lat = np.full(ra.shape, np.nan)
+    good = np.isfinite(ra) & np.isfinite(dec)
+    if good.any():
+        gal = SkyCoord(
+            ra[good], dec[good], unit="deg", frame="icrs"
+        ).galactic
+        lon[good] = gal.l.deg
+        lat[good] = gal.b.deg
+    # Galactic longitude runs 0-360; wrap it to [-180, 180) before flipping, or
+    # half the sky falls outside the Mollweide disk and is silently clipped.
+    lon = ((lon + 180.0) % 360.0) - 180.0
+    return -lon, lat
+
+
+def _sky_panel(ax, ra, dec, LogNorm) -> None:
+    x, y = _galactic_xy(ra, dec)
+    good = np.isfinite(x) & np.isfinite(y)
+    x, y = x[good], y[good]
+
+    if len(x) < 500:
         # A sparse pilot sample reads better as points than as a checkerboard
         # of one-count bins.
         ax.scatter(
-            np.radians(lon), np.radians(lat), s=12, alpha=0.7,
+            np.radians(x), np.radians(y), s=12, alpha=0.7,
             color="tab:blue", lw=0,
         )
-        ax.set_title(f"Sky distribution ({len(lon)} stars)", fontsize=10)
+        ax.set_title(f"Galactic sky distribution ({len(x)} stars)", fontsize=10)
     else:
-        counts, lon_edges, lat_edges = np.histogram2d(
-            lon, lat, bins=(72, 36), range=[[-180.0, 180.0], [-90.0, 90.0]]
+        counts, x_edges, y_edges = np.histogram2d(
+            x, y, bins=(72, 36), range=[[-180.0, 180.0], [-90.0, 90.0]]
         )
-        # hist2d returns (n_lon, n_lat); pcolormesh with 1-D edges wants
-        # (n_lat, n_lon).
+        # hist2d returns (n_x, n_y); pcolormesh with 1-D edges wants
+        # (n_y, n_x).
         c = counts.T
         vmax = max(2.0, float(c.max()))
         mesh = ax.pcolormesh(
-            np.radians(lon_edges),
-            np.radians(lat_edges),
+            np.radians(x_edges),
+            np.radians(y_edges),
             np.ma.masked_where(c == 0, c),
             shading="flat",
             cmap="magma",
             norm=LogNorm(vmin=1.0, vmax=vmax),
         )
-        ax.set_title(f"Sky density ({len(lon)} stars)", fontsize=10)
+        ax.set_title(f"Galactic sky density ({len(x)} stars)", fontsize=10)
         cb = ax.get_figure().colorbar(
             mesh, ax=ax, orientation="horizontal", fraction=0.05, pad=0.02
         )
         cb.set_label("stars per bin", fontsize=8)
         cb.ax.tick_params(labelsize=7)
 
+    # l = 0 at the centre, increasing to the left, as on any Galactic map.  The
+    # edges are left unlabelled: l = 180 is the same meridian on both sides and
+    # the label would collide with the latitude ticks.
+    ticks = np.radians(np.array([-180.0, -90.0, 0.0, 90.0, 180.0]))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels(["", "90\u00b0", "0\u00b0", "270\u00b0", ""], fontsize=7)
     ax.grid(alpha=0.25)
     ax.tick_params(labelsize=7)
 
@@ -169,8 +202,8 @@ def _scatter_panel(ax, x, y, xlabel, ylabel, title, LogNorm, invert_y=False) -> 
     y = np.asarray(y, dtype=float)
     good = np.isfinite(x) & np.isfinite(y)
     x, y = x[good], y[good]
-    if len(x) < 10:
-        ax.text(0.5, 0.5, "not enough sources", ha="center", va="center",
+    if len(x) == 0:
+        ax.text(0.5, 0.5, "no sources", ha="center", va="center",
                 transform=ax.transAxes, fontsize=9)
         ax.set_axis_off()
         return
@@ -180,19 +213,35 @@ def _scatter_panel(ax, x, y, xlabel, ylabel, title, LogNorm, invert_y=False) -> 
     pad_x = max(0.05, 0.05 * (hi - lo))
     pad_y = max(0.05, 0.05 * (hi_y - lo_y))
 
-    hb = ax.hexbin(
-        x, y, gridsize=35, mincnt=1, bins="log", cmap="Blues",
-        extent=(lo - pad_x, hi + pad_x, lo_y - pad_y, hi_y + pad_y),
-    )
     ax.set_xlabel(xlabel, fontsize=9)
     ax.set_ylabel(ylabel, fontsize=9)
     ax.set_title(title, fontsize=10)
     ax.tick_params(labelsize=8)
+
+    if len(x) < 30:
+        # A handful of stars reads better as points than as an almost empty
+        # hexbin (VVV, DECaPS2 and GLIMPSE all match only a few dozen stars).
+        ax.scatter(x, y, s=20, color="tab:blue", alpha=0.85, lw=0)
+    else:
+        hb = ax.hexbin(
+            x, y, gridsize=35, mincnt=1, bins="log", cmap="Blues",
+            extent=(lo - pad_x, hi + pad_x, lo_y - pad_y, hi_y + pad_y),
+        )
+        cb = ax.get_figure().colorbar(hb, ax=ax, fraction=0.046, pad=0.02)
+        cb.set_label("sources per cell", fontsize=7)
+        cb.ax.tick_params(labelsize=6)
+
     if invert_y:
+        # Set the limits first: set_ylim() would otherwise re-sort them and
+        # silently undo the inversion, leaving bright (negative) magnitudes at
+        # the bottom.
+        ax.set_ylim(lo_y - pad_y, hi_y + pad_y)
+        ax.set_xlim(lo - pad_x, hi + pad_x)
         ax.invert_yaxis()
-    cb = ax.get_figure().colorbar(hb, ax=ax, fraction=0.046, pad=0.02)
-    cb.set_label("sources per cell", fontsize=7)
-    cb.ax.tick_params(labelsize=6)
+    else:
+        ax.set_xlim(lo - pad_x, hi + pad_x)
+        ax.set_ylim(lo_y - pad_y, hi_y + pad_y)
+    ax.grid(alpha=0.2)
 
 
 def survey_overview(
@@ -248,7 +297,11 @@ def survey_overview(
     # --- color-color diagrams --------------------------------------------
     colors = []
     for b0, b1 in zip(bands[:-1], bands[1:]):
-        colors.append((f"{b0}-{b1}", mags[b0] - mags[b1]))
+        color = mags[b0] - mags[b1]
+        # Adjacent bands whose overlap is empty (GLIMPSE 5.8/8.0 in this
+        # sample, for instance) would only produce empty panels.
+        if np.any(np.isfinite(color)):
+            colors.append((f"{b0}-{b1}", color))
 
     if len(colors) >= 2:
         pairs = [(0, 1)]

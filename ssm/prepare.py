@@ -67,15 +67,18 @@ def positional_adql(spec: SurveySpec, upload: str = "priors") -> str:
 def gaia_id_adql(spec: SurveySpec, ids: np.ndarray) -> str:
     id_list = ",".join(str(int(i)) for i in ids)
     cols = [
-        f"t.{spec.gaia_id_col} AS gaia_id",
+        f"{spec.gaia_id_alias}.{spec.gaia_id_col} AS gaia_id",
         f"t.{spec.ra_col} AS ra",
         f"t.{spec.dec_col} AS dec",
     ]
     cols += [f"t.{c} AS {c}" for c in spec.select_columns]
-    where = f"t.{spec.gaia_id_col} IN ({id_list})"
+    where = f"{spec.gaia_id_alias}.{spec.gaia_id_col} IN ({id_list})"
+    if spec.gaia_id_link:
+        where += f" AND {spec.gaia_id_link}"
     if spec.where:
         where += f" AND ({spec.where})"
-    return f"SELECT {', '.join(cols)} FROM {spec.tap_table} AS t WHERE {where}"
+    frm = spec.gaia_id_from or f"{spec.tap_table} AS t"
+    return f"SELECT {', '.join(cols)} FROM {frm} WHERE {where}"
 
 
 # ---------------------------------------------------------------------------
@@ -181,11 +184,16 @@ def prepare_survey(
         blocks = blocks[:max_blocks]
 
     tables = []
+    fetch = _survey_fetch(key)
     for i, idx in enumerate(blocks):
         log.info("%s block %d/%d (%d stars)", key, i + 1, len(blocks), len(idx))
-        if spec.gaia_id_col:
+        if fetch is not None:
+            tables.append(
+                fetch(client, idx, priors["ra"][idx], priors["dec"][idx], spec, force=force)
+            )
+        elif spec.gaia_id_col:
             adql = gaia_id_adql(spec, priors["source_id"][idx])
-            table = client.query(adql, force=force)
+            tables.append(client.query(adql, force=force))
         else:
             upload = position_upload(
                 idx,
@@ -194,8 +202,7 @@ def prepare_survey(
                 spec.max_separation_arcsec / 3600.0,
             )
             adql = positional_adql(spec)
-            table = client.query(adql, uploads={"priors": upload}, force=force)
-        tables.append(table)
+            tables.append(client.query(adql, uploads={"priors": upload}, force=force))
 
     raw = _stack(tables)
     n_downloaded = len(next(iter(raw.values()))) if raw else 0
@@ -351,6 +358,12 @@ def spec_band_values(key: str):
 
     module = __import__(f"ssm.surveys.{key}", fromlist=["band_values"])
     return getattr(module, "band_values", to_band_values)
+
+
+def _survey_fetch(key: str):
+    """A module's ``fetch`` hook, when it does not speak TAP."""
+    module = __import__(f"ssm.surveys.{key}", fromlist=["fetch"])
+    return getattr(module, "fetch", None)
 
 
 def prepare_all(

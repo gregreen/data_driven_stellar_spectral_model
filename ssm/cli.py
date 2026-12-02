@@ -49,6 +49,8 @@ def cmd_prepare_priors(args):
         block_size=args.block_size,
         seed=args.seed,
         force=args.force,
+        n_plane=args.n_plane,
+        plane_b_max=args.plane_b_max,
     )
 
 
@@ -241,12 +243,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--n-stars", type=int, default=2000)
     sp.add_argument("--block-size", type=int, default=500)
     sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument(
+        "--n-plane",
+        type=int,
+        default=0,
+        help="extra stars with |b| < --plane-b-max (Galactic-plane surveys)",
+    )
+    sp.add_argument("--plane-b-max", type=float, default=2.0)
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_prepare_priors)
 
     sp = sub.add_parser("download-filters", help="download SVO filter curves")
     sp.add_argument("--lam-min", type=float, default=3000.0)
-    sp.add_argument("--lam-max", type=float, default=55000.0)
+    sp.add_argument("--lam-max", type=float, default=105000.0)
     sp.add_argument("--resolving-power", type=float, default=300.0)
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_download_filters)

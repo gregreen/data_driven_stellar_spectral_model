@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-from .surveys import panstarrs, sdss, twomass, unwise
+from .surveys import decaps, glimpse, jplus, panstarrs, sdss, twomass, unwise, vvv
 from .surveys.base import BandSpec, SurveySpec, band_space
 
 #: DO NOT REORDER.  Append only.
@@ -22,6 +22,10 @@ SURVEYS: Tuple[SurveySpec, ...] = (
     panstarrs.SPEC,
     twomass.SPEC,
     unwise.SPEC,
+    jplus.SPEC,
+    decaps.SPEC,
+    vvv.SPEC,
+    glimpse.SPEC,
 )
 
 SURVEY_INDEX: Dict[str, int] = {spec.key: i for i, spec in enumerate(SURVEYS)}

@@ -86,6 +86,10 @@ ssm/
     panstarrs.py   Pan-STARRS1 grizy (GAVO gps1.main)
     twomass.py     2MASS JHKs (IRSA TAP)
     unwise.py      unWISE W1/W2 (IRSA TAP)
+    jplus.py       J-PLUS DR4 twelve bands (CEFCA TAP)
+    decaps.py      DECaPS2 grizY (NOIRLab Data Lab TAP)
+    vvv.py         VVV JHKs (VizieR ASU, not TAP)
+    glimpse.py     GLIMPSE IRAC 3.6-8.0 um, 360+3D+Deep merged (IRSA TAP)
   prepare.py       the generic download -> crossmatch -> table driver
   filters.py       SVO filter download, band integration, band calibration
   extinction.py    CCM89 initialization, R(lambda|xi)
@@ -132,17 +136,15 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/pip install -e .
 
-# 1. a small training sample (300 stars) with Gaia positions from GAVO
-ssm prepare-priors --n-stars 300 --block-size 200
+# 1. a training sample: a few thousand field stars plus ~300 with |b| < 2 deg,
+#    so the Galactic-plane surveys (VVV, GLIMPSE) have something to observe
+ssm prepare-priors --n-stars 3000 --n-plane 300 --block-size 500
 
 # 2. filter curves from the SVO Filter Profile Service
 ssm download-filters
 
 # 3. download and crossmatch surveys against that sample
-ssm prepare sdss
-ssm prepare twomass
-ssm prepare panstarrs
-ssm prepare unwise
+ssm prepare-all
 
 # 4. assemble the joint table
 ssm build-observations
@@ -273,6 +275,23 @@ What the module must guarantee:
 * its magnitudes are tagged correctly (AB, or Vega through
   `BandSpec.ab_offset`), so the model can predict in the same space.
 
+### Surveys that do not speak TAP
+
+Three escape hatches cover the real services:
+
+| route | when |
+|---|---|
+| `gaia_id_col` | the photometry table carries a Gaia DR3 id |
+| `gaia_id_from` / `gaia_id_link` | the id lives in a separate crossmatch table (`jplus`, `decaps`) |
+| `fetch(client, star_index, ra, dec, spec, force=...)` | the service is not TAP, or several catalogues must be merged (`vvv`, `glimpse`) |
+
+A module that defines `fetch` returns an astropy table with `sid`, `ra`, `dec`
+and the columns its `BandSpec`s name; everything after that (association,
+quality masks, native space, HDF5, diagnostics) is the generic driver.
+`glimpse.py` is the worked example: it queries three catalogues with the
+upload join and combines each band with an inverse-variance weighted mean,
+inflated by the Birge ratio because the catalogues share IRAC data.
+
 ### Partial photometry is the norm
 
 A survey contributes whatever valid measurements it has, band by band.  PS1
@@ -349,7 +368,8 @@ $$
 
 The band integral is a weighted sum over the model bins and is evaluated with
 `logsumexp` (the spectrum spans ten orders of magnitude between 3000 Å and
-5.5 µm).  `a` and `c` are zero-centered with narrow priors (0.05 in $\ln T$);
+10.5 µm, the red edge of IRAC I4).  `a` and `c` are zero-centered with narrow
+priors (0.05 in $\ln T$);
 `z_b` is a magnitude zero point with a 0.02 mag prior.  There is deliberately no
 constant term in the shape correction: it would be exactly degenerate with
 $z_b$.
@@ -358,7 +378,7 @@ $z_b$.
 `BandSet.space` (0 flux, 1 AB magnitude, 2 Vega magnitude) and
 `BandSet.ab_offset` carry the choice:
 
-* flux catalog (unWISE): $r_b = (f_{\mathrm{obs}} - f_b)/\sigma_{f,b}$ with
+* flux catalog (unWISE, DECaPS2): $r_b = (f_{\mathrm{obs}} - f_b)/\sigma_{f,b}$ with
   $f_b$ the band-averaged AB flux in nanomaggies;
 * AB catalog (SDSS, Pan-STARRS): $r_b = (m_{\mathrm{obs}} - m_b)/\sigma_m$;
 * Vega catalog (2MASS): $m_b$ is shifted by $AB - \mathrm{Vega}$ first.
@@ -442,11 +462,12 @@ sister project.
 
 Working end to end:
 
-* prior sample + Gaia positions/parallax/photometry (GAVO, block queries);
-* SVO filter bank (18 bands over 3000–55000 Å);
-* SDSS, Pan-STARRS1, 2MASS and unWISE preparation via TAP, with both the
-  Gaia-id and the upload-join crossmatch paths, and a diagnostic overview
-  figure per survey;
+* prior sample + Gaia positions/parallax/photometry (GAVO, block queries),
+  optionally enriched with Galactic-plane stars (`--n-plane`);
+* SVO filter bank (42 bands over 3000–105000 Å, i.e. 0.3–10.5 µm);
+* SDSS, Pan-STARRS1, 2MASS, unWISE, J-PLUS DR4, DECaPS2, VVV and GLIMPSE
+  preparation, with the Gaia-id, Gaia-crossmatch-join, upload-join and
+  non-TAP (VizieR ASU) routes, and a diagnostic overview figure per survey;
 * joint observation table and the intrinsic-spectrum network;
 * Gauss-Newton per-star solve and the interlaced Adam trainer;
 * `predict` for a set of stellar parameters.
@@ -455,11 +476,22 @@ Not yet implemented:
 
 * Gaia BP/RP spectra (`observables/gaia_xp.py` has the full design);
 * Euclid NISP spectra (`observables/euclid.py`);
-* J-PLUS, DECaPS2, VVV, and the remaining photometric surveys (each is one
-  module — see the contract);
 * Student-t likelihoods and per-survey systematic terms;
 * checkpoint/resume and multi-GPU sharding;
 * posterior sampling / error propagation through the Fisher matrix.
+
+Known data limitations, in the order they will bite:
+
+* **VVV** (VizieR II/376) is a *variability-selected* catalogue of merged
+  detections; the VizieR TAP service has been unreachable from this machine, so
+  the module uses the ASU endpoint of the Harvard mirror with one cached cone
+  search per star.  Only plane stars are queried, and the bright end is
+  saturated, so a sample of bright spectroscopic stars matches only a handful.
+* **GLIMPSE** matches the plane stars, but the 5.8 and 8.0 µm magnitudes are
+  absent for almost all bright, high-latitude-plane sources in the current
+  sample; the bands are declared and will fill in for fainter stars.
+* **DECaPS2** and **J-PLUS** cover the southern and northern sky respectively,
+  so each sees a few dozen of the 338 stars.
 
 ## Environment
 

@@ -128,8 +128,17 @@ def build_priors(
     force: bool = False,
     out: Path = PRIORS_PATH,
     harmonized: Path = HARMONIZED_CATALOG,
+    n_plane: int = 0,
+    plane_b_max: float = 2.0,
 ) -> Path:
-    """Sample stars, attach Gaia positions/parallaxes, and write ``priors.h5``."""
+    """Sample stars, attach Gaia positions/parallaxes, and write ``priors.h5``.
+
+    ``n_plane`` asks for that many additional stars with ``|b| < plane_b_max``.
+    Galactic-plane surveys (VVV, GLIMPSE) cover only a few per cent of the sky,
+    so a purely random sample of a mostly high-latitude catalog contains almost
+    none of their sources; the plane stars are drawn from an enlarged candidate
+    pool and kept in addition to the ``n_stars`` field stars.
+    """
     out = Path(out)
     if out.exists() and not force:
         log.info("%s exists; use --force to rebuild", out)
@@ -138,12 +147,13 @@ def build_priors(
     t0 = time.time()
     ids = _read_harmonized_ids(harmonized)
     rng = np.random.default_rng(seed)
-    n_stars = min(n_stars, len(ids))
-    coin = rng.choice(len(ids), size=n_stars, replace=False)
+    # Plane stars are rare in the catalog, so the candidate pool is enlarged.
+    n_draw = min(n_stars + (6 * n_plane if n_plane else 0), len(ids))
+    coin = rng.choice(len(ids), size=n_draw, replace=False)
     coin.sort()
     sampled_ids = ids[coin]
 
-    log.info("Querying Gaia for %d stars in blocks of %d", n_stars, block_size)
+    log.info("Querying Gaia for %d stars in blocks of %d", n_draw, block_size)
     gaia = _fetch_gaia(sampled_ids, block_size=block_size, force=force)
 
     # Keep only stars the Gaia service returned.
@@ -152,12 +162,40 @@ def build_priors(
     pos = np.searchsorted(gaia_ids, sampled_ids)
     pos = np.clip(pos, 0, len(gaia_ids) - 1)
     found = gaia_ids[pos] == sampled_ids
-    log.info("Gaia returned %d/%d stars", int(found.sum()), n_stars)
+    log.info("Gaia returned %d/%d stars", int(found.sum()), len(sampled_ids))
 
     sampled_ids = sampled_ids[found]
     coin = coin[found]
     for key in gaia:
         gaia[key] = np.asarray(gaia[key])[order][pos[found]]
+
+    if n_plane > 0:
+        from astropy.coordinates import SkyCoord
+
+        gal_b = np.abs(
+            SkyCoord(gaia["ra"], gaia["dec"], unit="deg").galactic.b.deg
+        )
+        plane = np.where(gal_b < plane_b_max)[0]
+        n_take = int(min(n_plane, len(plane)))
+        chosen_plane = (
+            rng.choice(plane, size=n_take, replace=False)
+            if n_take
+            else np.array([], dtype=np.int64)
+        )
+        rest = np.setdiff1d(np.arange(len(sampled_ids)), chosen_plane)
+        n_field = int(min(n_stars, len(rest)))
+        chosen_field = rng.choice(rest, size=n_field, replace=False)
+        keep = np.sort(np.concatenate([chosen_plane, chosen_field]).astype(np.int64))
+        log.info(
+            "keeping %d plane stars (|b| < %.1f) and %d field stars",
+            n_take,
+            plane_b_max,
+            n_field,
+        )
+        sampled_ids = sampled_ids[keep]
+        coin = coin[keep]
+        for key in gaia:
+            gaia[key] = np.asarray(gaia[key])[keep]
 
     rows = _read_harmonized_rows(harmonized, coin)
     assert np.array_equal(rows["source_id"], sampled_ids)
@@ -211,6 +249,8 @@ def build_priors(
         attrs={
             "n_stars": len(sampled_ids),
             "n_requested": int(n_stars),
+            "n_plane_requested": int(n_plane),
+            "plane_b_max": float(plane_b_max),
             "seed": int(seed),
             "gaia_service": GAVO,
             "gaia_table": GAVO_GAIA_TABLE,
@@ -222,6 +262,8 @@ def build_priors(
     meta = {
         "n_stars": int(len(sampled_ids)),
         "n_requested": int(n_stars),
+        "n_plane_requested": int(n_plane),
+        "plane_b_max": float(plane_b_max),
         "seed": int(seed),
         "seconds": round(time.time() - t0, 1),
     }

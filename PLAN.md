@@ -37,27 +37,37 @@ Acceptance: 299/300 stars returned for a 300-star sample (one source is not in
 
 - [x] `ssm download-filters`: `astroquery.svo_fps.SvoFps` for each registered
       band, resampled onto the model grid.
-- [x] Model grid 3000–55000 Å, log-spaced (default R = 300); the red limit is
-      set by WISE W2 at 4.6 µm.
+- [x] Model grid 3000–105000 Å, log-spaced (default R = 300); the red limit is
+      set by IRAC I4 at 8.0 µm (curve out to 10.5 µm).
 - [x] Pivot wavelengths and characteristic widths stored with the curves.
 - [x] Band integration as a weighted sum with `logsumexp`.
 - [x] Unit test: a flat spectrum reproduces the analytic AB magnitude.
 
-## Phase 3 — survey modules (done for four surveys)
+## Phase 3 — survey modules (done for eight surveys)
 
 - [x] Generic driver `ssm/prepare.py`:
   - block of training stars → ADQL;
-  - Gaia-id path (`WHERE source_id IN (...)`) or positional path
-    (TAP upload + `CONTAINS(POINT(...), CIRCLE(...))`);
-  - nearest-match reduction, separation cut, quality cuts, AB conversion;
+  - Gaia-id path (`WHERE source_id IN (...)`), Gaia-crossmatch-join path
+    (`gaia_id_from`/`gaia_id_link`), positional path (TAP upload) or a
+    module `fetch` hook for non-TAP services;
+  - nearest-match reduction, separation cut, per-band quality masks,
+    native-space extraction;
   - `data/training/<key>/<key>.h5` + provenance JSON.
 - [x] `sdss` (GAVO `sdssdr16.main`, ugriz, model magnitudes).
 - [x] `twomass` (IRSA `fp_psc`, JHKs, Vega → AB).
 - [x] `panstarrs` (GAVO `gps1.main`, grizy).
 - [x] `unwise` (IRSA `unwise_2019`, W1/W2, nanomaggies; **not AllWISE**).
+- [x] `jplus` (CEFCA `jplus-dr4`, 12 bands, array columns sliced client-side,
+      Gaia id through `jplus.xmatch_gaia_dr3`).
+- [x] `decaps` (Data Lab `decaps_dr2.object`, grizY in maggies; Gaia id through
+      the 1.5" crossmatch table, because Data Lab uploads are broken).
+- [x] `vvv` (VizieR II/376/vvv4 through the Harvard ASU endpoint, JHKs; one
+      cached cone per star inside the footprint).
+- [x] `glimpse` (IRSA `glimpse360c` + `glimpse3d_v1cat_tbl` + `deepglimpsec`,
+      IRAC 3.6-8.0 µm, merged per band with an inverse-variance weighted mean).
 - [x] Gaia `G/BP/RP` attached from the prior table, no extra download.
-- [x] One diagnostic overview per survey (`plots/<key>/overview.png`): sky
-      distribution/density, sources per band, filter profiles restricted to
+- [x] One diagnostic overview per survey (`plots/<key>/overview.png`): Galactic
+      sky distribution/density, sources per band, filter profiles restricted to
       their nonzero range, color-color diagrams, color-absolute-magnitude
       diagram for stars with a good parallax.
 
@@ -69,10 +79,14 @@ Decisions that came out of testing:
 * **FITS caching needs fixed-width strings.**  TAP returns variable-length
   strings (`ph_qual`) that astropy writes as the invalid `P3A()`; `_fits_safe`
   converts them.
+* **Service-specific routes are metadata, not code.**  J-PLUS and DECaPS2 put
+  the Gaia id in a crossmatch table (`gaia_id_from`/`gaia_id_link`), VVV is not
+  TAP at all and GLIMPSE needs to merge three catalogues, so both define a
+  `fetch` hook; everything downstream stays generic.
 
-Acceptance for the 300-star sample: SDSS 141/299, Pan-STARRS1 187/299,
-2MASS 256/299, unWISE 280/299 (footprint limited), median separation
-~0.1–0.2″.
+Acceptance for the 3246-star sample (3000 field + 246 plane): SDSS 1588,
+Pan-STARRS1 2140, 2MASS 2985, unWISE 3029, J-PLUS 504, DECaPS2 98, VVV 45,
+GLIMPSE 105, median separation ~0.1–0.2″.
 
 ## Phase 4 — joint table and training (done, smoke-tested)
 

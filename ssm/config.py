@@ -135,7 +135,7 @@ class WavelengthGrid:
     def logspace(
         cls,
         lam_min: float = 3000.0,
-        lam_max: float = 55000.0,
+        lam_max: float = 105000.0,
         resolving_power: float = 300.0,
     ) -> "WavelengthGrid":
         n = max(2, int(np.ceil(resolving_power * np.log(lam_max / lam_min))) + 1)
@@ -168,9 +168,10 @@ class ModelConfig:
     """Everything that defines the model, serialised next to a trained run."""
 
     # --- wavelength grid ---------------------------------------------------
-    #: The model must reach the WISE bands (4.6 um); the red limit is 5.5 um.
+    #: The model must reach the IRAC 8 um band (Spitzer/GLIMPSE); the red limit
+    #: is 10.5 um, where the I4 transmission drops to zero.
     lam_min: float = 3000.0
-    lam_max: float = 55000.0
+    lam_max: float = 105000.0
     resolving_power: float = 300.0
 
     # --- intrinsic spectrum network ---------------------------------------

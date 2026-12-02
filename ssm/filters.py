@@ -150,10 +150,18 @@ class BandSet:
         """Perturbed responses and their pivot wavelengths (JAX)."""
         import jax.numpy as jnp
 
+        inband = self.transmission > 0.0
         x = (self.lam[None, :] - self.pivot[:, None]) / self.width[:, None]
-        ln_t = jnp.log(jnp.maximum(self.transmission, 1e-30))
+        # The perturbation is only defined where the response is: outside the
+        # band x is huge (the grid reaches 10.5 um, a narrow J-PLUS filter has a
+        # width of a few hundred Angstrom), so exp(ln_t) overflows and its
+        # gradient is 0 * inf = nan even though ``where`` discards the value.
+        # Zeroing x outside the band keeps every quantity finite; the response
+        # is masked to zero there anyway.
+        x = jnp.where(inband, x, 0.0)
+        ln_t = jnp.log(jnp.where(inband, self.transmission, 1.0))
         ln_t = ln_t + shape_a[:, None] * x + shape_c[:, None] * x**2
-        t = jnp.where(self.transmission > 0.0, jnp.exp(ln_t), 0.0)
+        t = jnp.where(inband, jnp.exp(ln_t), 0.0)
         num = jnp.sum(self.lam[None, :] * t, axis=1)
         den = jnp.sum(t / self.lam[None, :], axis=1)
         pivot = jnp.sqrt(num / jnp.maximum(den, 1e-300))

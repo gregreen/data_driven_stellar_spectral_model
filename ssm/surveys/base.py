@@ -67,12 +67,18 @@ class BandSpec:
     #: Column names for magnitude-style photometry.
     mag_col: Optional[str] = None
     err_col: Optional[str] = None
+    #: Index into an array-valued ``mag_col``/``err_col`` (J-PLUS and J-PAS
+    #: store all 12 filters as one vector column, and ADQL cannot index it).
+    mag_index: Optional[int] = None
     #: AB - Vega (add to the reported Vega magnitude to get AB).
     ab_offset: float = 0.0
     #: Column names for flux-style photometry (nanomaggies).
     flux_col: Optional[str] = None
     flux_err_col: Optional[str] = None
     nanomaggie: bool = False
+    #: Factor that converts the catalog's flux unit to nanomaggies.  DECaPS
+    #: reports maggies (1 maggy = 3631 Jy = 1e9 nanomaggies), so 1e9 there.
+    flux_scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -89,6 +95,16 @@ class SurveySpec:
     #: Set when the survey table carries a Gaia DR3 source id; the driver then
     #: queries ``WHERE source_id IN (...))`` instead of uploading positions.
     gaia_id_col: Optional[str] = None
+    #: Alias of the table that holds ``gaia_id_col`` (default: the photometry
+    #: table, aliased ``t``).  When the id lives in a separate crossmatch table
+    #: this is that table's alias, e.g. ``"x"``.
+    gaia_id_alias: str = "t"
+    #: Full ``FROM`` clause for the Gaia-id route, aliasing the photometry table
+    #: as ``t``.  Defaults to ``"<tap_table> AS t"``; set it to include a
+    #: crossmatch table, e.g. ``"jplus.xmatch_gaia_dr3 AS x, jplus.MagABDualObj AS t"``.
+    gaia_id_from: str = ""
+    #: Extra join predicate for the Gaia-id route, e.g. ``"x.tile_id = t.tile_id"``.
+    gaia_id_link: str = ""
     max_separation_arcsec: float = 1.0
     #: Extra ADQL constraints, applied server-side.
     where: str = ""
@@ -133,9 +149,18 @@ def to_band_values(
         if band.nanomaggie:
             value = np.asarray(raw[band.flux_col], dtype=float)
             sigma = np.asarray(raw[band.flux_err_col], dtype=float)
+            if band.mag_index is not None:
+                value = value[:, band.mag_index]
+                sigma = sigma[:, band.mag_index]
+            if band.flux_scale != 1.0:
+                value = value * band.flux_scale
+                sigma = sigma * band.flux_scale
         else:
             value = np.asarray(raw[band.mag_col], dtype=float)
             sigma = np.asarray(raw[band.err_col], dtype=float)
+            if band.mag_index is not None:
+                value = value[:, band.mag_index]
+                sigma = sigma[:, band.mag_index]
         bad = ~np.isfinite(value) | ~np.isfinite(sigma) | (sigma <= 0.0)
         if masks is not None and band.name in masks:
             bad = bad | ~np.asarray(masks[band.name], dtype=bool)

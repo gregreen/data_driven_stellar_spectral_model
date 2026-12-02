@@ -81,13 +81,88 @@ Never cut on `flux > 0`: a negative flux is a measurement, and the flags
 (`qf`, `fracflux`, `ph_qual`, the reported sigma) are what reject broken
 photometry.
 
+## J-PLUS (DR4)
+
+* `https://archive.cefca.es/catalogues/vo/tap/jplus-dr4`, table
+  `jplus.MagABDualObj`.  DR4 (Nov 2025) supersedes DR3 at the same URL shape.
+* The 12 magnitudes are **array columns** (`mag_auto`, `mag_err_auto`, `flags`,
+  `mask_flags`, 12 wide).  ADQL cannot index an array, so the vectors are
+  selected whole and sliced client-side with `BandSpec.mag_index`; the order is
+  frozen in `jplus.Filter` (filter_id 1..12 → rSDSS, gSDSS, iSDSS, zSDSS,
+  uJAVA, J0378, J0395, J0410, J0430, J0515, J0660, J0861).
+* The Gaia DR3 id lives in `jplus.xmatch_gaia_dr3`, joined on
+  `(tile_id, number)`; hence `gaia_id_from`/`gaia_id_link` in `SurveySpec`.
+* `flags` is the SExtractor bitmask (per band): bits 1/4/8/16 (neighbour or bad
+  pixels, saturation, truncation, incomplete aperture) reject the band, bit 2
+  (deblended) is accepted.
+
+## DECaPS2
+
+* `https://datalab.noirlab.edu/tap`, table `decaps_dr2.object` (Saydjari+ 2023).
+* **TAP uploads are broken there.**  Any inline upload (VOTable from pyvo, a
+  form field, a file part) fails with `failed to read table ... Content is not
+  allowed in prolog.` -- and it fails identically for an empty file and for a
+  file of plain text, i.e. the content is never parsed.  `pyvo`'s
+  `submit_job(query, uploads={...})` therefore ends in phase ERROR.
+* Route used instead: the pre-computed 1.5 arcsec crossmatch
+  `gaia_dr3.x1p5__gaia_source__decaps_dr2__object`, filtered by `id1 IN (...)`
+  and joined to the photometry on `obj_id`.  Same block-of-ids idea as the
+  Gaia-id route, a handful of rows per query.
+* Fluxes are **maggies** (1 maggy = 3631 Jy), verified against `mean_mag_*`;
+  `BandSpec.flux_scale = 1e9` converts to nanomaggies.
+* `err_*` is the uncertainty of the *mean* flux, so the matched pair is
+  `mean_*` +- `err_*`.
+* Data Lab's job-status endpoint takes longer than pyvo's 10 s poll timeout, so
+  `ssm/tap.py` raises `DEFAULT_JOB_POLL_TIMEOUT` before submitting.
+
+## VVV
+
+* VizieR **II/376/vvv4** (Minniti+ 2023, DR4.2) -- note `vvv4`, not `vvv1`.
+* The VizieR TAP service (`tapvizier.cds.unistra.fr`) has been unreachable from
+  this machine for the whole session, as are WFAU/VSA and every VizieR mirror
+  except `vizier.cfa.harvard.edu`, and CDS returns "Page unavailable" for
+  `asu-tsv`.  So the module uses the ASU/TSV endpoint of the Harvard mirror,
+  one cached cone search per star (`data/interim/vizier/`).
+* ASU quirks, all learned the hard way:
+  - `-c` wants `RA±DEC` **concatenated without a space** (`-c=266.211-23.627`);
+    a space or `%20` returns an empty answer.
+  - `PriOrSec` is not selectable: adding it silently empties the answer.  Use
+    `Prim` (1 = primary detection) to drop tile-seam duplicates.
+  - Keep `-c.rm` **small** (0.1 arcmin).  The server caps the answer at
+    `-out.max` rows in index order, so a 1 arcmin cone in a crowded field is
+    truncated before it reaches the star: the true 0.14 arcsec counterpart was
+    missing from a 100-row answer.
+* Only the footprint is queried (`|b| < 2.5`, `-65 < Dec < -17`, `173 < RA <
+  282`); the rest of the sample would only produce empty queries.
+* Vega magnitudes (VISTA JHKs), AB-Vega offsets taken from 2MASS since the
+  filters were designed to match.
+
+## GLIMPSE
+
+* IRSA TAP, three catalogues with the same columns: `glimpse360c` (full plane),
+  `glimpse3d_v1cat_tbl` (inner Galaxy, deeper), `deepglimpsec` (selected
+  fields, deepest).
+* Merged, not stacked: per band the measurements are combined with an
+  inverse-variance weighted mean, inflated by the Birge ratio
+  `sqrt(max(1, chi2/(n-1)))` because the catalogues are reductions of
+  overlapping IRAC data.  A band measured once passes through unchanged.
+* Per-band quality: `sn_* >= 5` and `m* >= 2` (number of detections).  The SQF
+  bitmask is only documented by reference and is not decoded.
+* The magnitude error column is `d3_6m` / `d4_5m` / `d5_8m` / `d8_0m`.
+* 5.8 and 8.0 um are frequently absent for bright sources; in the current
+  338-star sample only 3.6 and 4.5 um have measurements.
+
 ## Filters
 
 * `astroquery.svo_fps.SvoFps`, IDs like `PAN-STARRS/PS1.g`, `SLOAN/SDSS.u`,
-  `2MASS/2MASS.J`, `WISE/WISE.W1`, `GAIA/GAIA3.G` (the ID is case-sensitive;
-  lowercase `PanSTARRS/PS1.g` is not found).
-* The grid must reach 5.5 um for W2; using 25 um silently drops W1/W2 with
-  "filter has no overlap with the model grid".
+  `2MASS/2MASS.J`, `WISE/WISE.W1`, `OOJ/JPLUS.J0395`, `CTIO/DECam.g`,
+  `Paranal/VISTA.J`, `Spitzer/IRAC.I1`, `GAIA/GAIA3.G` (case-sensitive;
+  lowercase `PanSTARRS/PS1.g` is not found, and J-PLUS lives under `OAJ/`, not
+  `J-PLUS/`).
+* The grid must reach **10.5 um**: IRAC I4 (8.0 um) spans 6.2-10.5 um, and any
+  band whose curve does not overlap the grid is silently dropped with "filter
+  has no overlap with the model grid" (this is how 5.5 um was noticed to be too
+  short).
 
 ## TAP table uploads
 

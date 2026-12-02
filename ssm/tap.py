@@ -170,6 +170,15 @@ class TAPClient:
         return result.to_table()
 
     def _run_async(self, adql: str, uploads, maxrec) -> Table:
+        # pyvo polls the job status with a 10 s read timeout, which NOIRLab's
+        # Data Lab (large and busy) routinely exceeds; the very first status
+        # request then raises ReadTimeout and the query never runs.
+        from pyvo.dal import tap as pyvo_tap
+
+        pyvo_tap.DEFAULT_JOB_POLL_TIMEOUT = max(
+            pyvo_tap.DEFAULT_JOB_POLL_TIMEOUT, 120.0
+        )
+
         job = self.service().submit_job(
             adql,
             uploads=uploads,
