@@ -44,6 +44,7 @@ import hashlib
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -101,6 +102,20 @@ NEIGHBOURHOOD_TABLE = "gaiadr4.dr3_neighbourhood"
 _TERMINAL_PHASES = ("COMPLETED", "ERROR", "ABORT", "ABORTED", "SKIPPED", "UNKNOWN")
 #: UWS phases before a job has started executing.
 _ACTIVE_PHASES = ("PENDING", "QUEUED", "HELD", "SUSPENDED", "EXECUTING")
+
+
+def _job_age_minutes(created: str) -> Optional[float]:
+    """Minutes since a UWS ``creationTime`` (ISO-8601); ``None`` if unparsable."""
+    text = (created or "").strip()
+    if not text:
+        return None
+    try:
+        stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - stamp).total_seconds() / 60.0
 
 #: ``<uws:jobref id=...><uws:phase>...</uws:phase>...<uws:creationTime>...``
 _JOBREF_RE = re.compile(
@@ -241,7 +256,17 @@ class GaiaDDS:
     max_wait: float = 3600.0
     #: Extra parameters for the delivery POST (file format, structure, ...).
     delivery_parameters: Dict[str, str] = field(default_factory=dict)
+    #: A job that has waited this long for a slot is treated as abandoned.  Each
+    #: unfinished job holds one of the server's ten database connections, so a
+    #: run killed mid-poll otherwise blocks every later submission.
+    stale_minutes: float = 15.0
+    #: The same, but for jobs that did start: those are doing real work, so only
+    #: give up on them when they look hung rather than merely slow.
+    hanging_minutes: float = 90.0
+    #: Seconds between backlog sweeps inside :meth:`submit_query`.
+    drain_interval: float = 120.0
     session: object = None
+    _last_drain: float = 0.0
 
     def __post_init__(self):
         import requests
@@ -332,9 +357,10 @@ class GaiaDDS:
     def cancel_pending(self) -> List[str]:
         """Abort every job of ours that has not finished; returns their ids.
 
-        A run killed mid-poll leaves jobs behind, and they hold one of the
-        server's ten database connections each, after which every new query is
-        refused with ``429 max connections reached``.
+        This is the blunt version, for when a run is known to be gone.  During a
+        normal run :meth:`drain_stale_jobs` is the one that keeps the queue clear,
+        because it only gives up on jobs that have waited long enough to be
+        abandoned.
         """
         aborted = []
         for job in self.jobs():
@@ -344,6 +370,56 @@ class GaiaDDS:
                 aborted.append(job["id"])
                 log.info("aborted %s job %s", job["phase"], job["id"])
         return aborted
+
+    def drain_stale_jobs(self) -> List[str]:
+        """Abort our own jobs that have been waiting for a slot for too long.
+
+        Every unfinished job holds one of the server's ten database connections.
+        A run that dies while polling therefore leaves a backlog that makes every
+        later submission answer 504, which is exactly what happened here: 168
+        jobs sat ``PENDING`` and no new query could be submitted.  Sweeping the
+        backlog before submitting means the submission that needs a connection is
+        the one that frees it, and no external watchdog has to exist.
+
+        Only jobs that have waited ``stale_minutes`` are touched, so the batch
+        another worker submitted seconds ago is never a candidate, and one that
+        is already executing gets the more generous ``hanging_minutes``.
+        """
+        aborted: List[str] = []
+        try:
+            jobs = self.jobs()
+        except Exception as exc:  # noqa: BLE001 - the sweep must not block a submit
+            log.warning("could not list the jobs to clear the backlog: %s", exc)
+            return aborted
+        for job in jobs:
+            if job["phase"] in _TERMINAL_PHASES:
+                continue
+            age = _job_age_minutes(job.get("creation", ""))
+            if age is None:
+                continue
+            limit = (
+                self.hanging_minutes
+                if job["phase"] in ("EXECUTING", "RUNNING")
+                else self.stale_minutes
+            )
+            if age < limit:
+                continue
+            if self.abort_job(self._tap_job_url(job["id"])):
+                aborted.append(job["id"])
+                log.info(
+                    "aborted a %s job that had waited %.0f min", job["phase"], age
+                )
+        if aborted:
+            log.info("cleared %d stale job(s) from the backlog", len(aborted))
+        return aborted
+
+    def _maybe_drain(self) -> None:
+        """Run :meth:`drain_stale_jobs`, but not on every single submission."""
+        now = time.monotonic()
+        if now - self._last_drain < self.drain_interval:
+            return
+        self._last_drain = now
+        self.drain_stale_jobs()
 
     def find_job(self, query: str, phases: Sequence[str] = ("COMPLETED",)) -> Optional[str]:
         """Id of our most recent job whose ADQL text is exactly ``query``."""
@@ -371,6 +447,7 @@ class GaiaDDS:
         after a failed submission the job list is scanned for a matching job
         before the error is reported.
         """
+        self._maybe_drain()
         last: Optional[Exception] = None
         for attempt in range(1, self.attempts + 1):
             try:

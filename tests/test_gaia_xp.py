@@ -505,3 +505,104 @@ def test_narrowing_to_float32_only_happens_when_it_is_lossless(tmp_path):
     with h5py.File(path, "r") as handle:
         assert handle["exact"].dtype == np.dtype("f4")
         assert handle["inexact"].dtype == np.dtype("f8")
+
+
+# ---------------------------------------------------------------------------
+# Clearing the job backlog before submitting (AIP holds a connection per job)
+# ---------------------------------------------------------------------------
+def _minutes_ago(minutes: float) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    stamp = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+    return stamp.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+class _JobClient(gaia_xp.GaiaDDS):
+    """AIP client whose job list and aborts are local."""
+
+    def __init__(self, jobs, **kwargs):
+        super().__init__(token="t", session=_Session(), **kwargs)
+        self._jobs = list(jobs)
+        self.aborted = []
+        self.submitted = []
+
+    def jobs(self):
+        return [dict(job) for job in self._jobs]
+
+    def abort_job(self, job_url):
+        self.aborted.append(job_url.rsplit("/", 1)[-1])
+        return True
+
+    def _request(self, what, method, url, **kwargs):
+        if method == "POST" and url.endswith("/async"):
+            self.submitted.append(kwargs["data"]["QUERY"])
+
+            class _R:
+                status_code = 303
+                headers = {"Location": "https://gaia.aip.de/tap/async/job-new"}
+                text = ""
+
+            return _R()
+        raise AssertionError(f"unexpected request: {method} {url}")
+
+
+def test_a_stale_pending_job_is_aborted_before_a_new_submission():
+    client = _JobClient(
+        [
+            {"id": "old-pending", "phase": "PENDING", "creation": _minutes_ago(45)},
+            {"id": "fresh-pending", "phase": "PENDING", "creation": _minutes_ago(1)},
+            {"id": "done", "phase": "COMPLETED", "creation": _minutes_ago(300)},
+        ]
+    )
+    client.submit_query("SELECT 1")
+
+    assert client.aborted == ["old-pending"]
+    assert client.submitted == ["SELECT 1"]
+
+
+def test_a_running_job_is_only_aborted_when_it_looks_hung():
+    client = _JobClient(
+        [
+            {"id": "slow-but-working", "phase": "EXECUTING", "creation": _minutes_ago(20)},
+            {"id": "hung", "phase": "EXECUTING", "creation": _minutes_ago(200)},
+        ]
+    )
+    client.drain_stale_jobs()
+    assert client.aborted == ["hung"]
+
+
+def test_an_unparsable_creation_time_is_left_alone():
+    client = _JobClient([{"id": "mystery", "phase": "PENDING", "creation": ""}])
+    assert client.drain_stale_jobs() == []
+
+
+def test_a_failing_job_list_does_not_block_the_submission():
+    class _Blind(_JobClient):
+        def jobs(self):
+            raise RuntimeError("HTTP 504")
+
+    client = _Blind([])
+    assert client.drain_stale_jobs() == []
+    client.submit_query("SELECT 2")
+    assert client.submitted == ["SELECT 2"]
+
+
+def test_the_sweep_runs_at_most_once_per_interval(monkeypatch):
+    client = _JobClient(
+        [{"id": "old", "phase": "PENDING", "creation": _minutes_ago(45)}],
+        drain_interval=120.0,
+    )
+    clock = iter([1000.0, 1030.0, 1400.0])
+    monkeypatch.setattr(gaia_xp.time, "monotonic", lambda: next(clock))
+
+    client._maybe_drain()   # first call: drains
+    client._maybe_drain()   # 30 s later: skipped
+    client._maybe_drain()   # 400 s later: drains again
+    assert client.aborted == ["old", "old"]
+
+
+def test_job_ages_come_from_the_creation_time():
+    assert gaia_xp._job_age_minutes("") is None
+    assert gaia_xp._job_age_minutes("not-a-date") is None
+    age = gaia_xp._job_age_minutes(_minutes_ago(30))
+    assert 29.5 < age < 30.5
