@@ -218,3 +218,48 @@ def test_merging_is_skipped_when_the_output_exists(tmp_path):
     out = gaia_xp.merge_xp_files([shard], tmp_path / "merged.h5")
     again = gaia_xp.merge_xp_files([shard], out)
     assert again == out
+
+
+class _DroppingGaia(_FakeGaia):
+    """Drops any retrieval larger than ``tolerated`` ids, like the gateway does."""
+
+    def __init__(self, bundle, tolerated):
+        super().__init__(bundle=bundle)
+        self.tolerated = tolerated
+
+    def load_data(self, ids=None, **kwargs):
+        if len(ids) > self.tolerated:
+            raise ConnectionError("Remote end closed connection without response")
+        return super().load_data(ids=ids, **kwargs)
+
+
+def test_a_dropped_retrieval_is_split_instead_of_lost():
+    delivered = Table({"source_id": [1]})
+    fake = _DroppingGaia(delivered, tolerated=4)
+    client = gaia_xp.GaiaArchive(gaia=fake, logged_in=True, attempts=1)
+    client.fetch_block(list(range(16)))
+
+    # 16 -> 8 -> 4, and every id is still requested
+    assert client.batch_cap == 4
+    assert sorted(i for call in fake.loaded for i in call) == list(range(16))
+    assert all(len(call) <= 8 for call in fake.loaded)
+
+
+def test_the_smaller_retrieval_size_is_kept_for_later_calls():
+    delivered = Table({"source_id": [1]})
+    fake = _DroppingGaia(delivered, tolerated=4)
+    client = gaia_xp.GaiaArchive(gaia=fake, logged_in=True, attempts=1)
+
+    client.fetch_block(list(range(16)))
+    dropped = len(fake.loaded)
+    client.fetch_block(list(range(100, 116)))
+    # no further oversize attempt: the client starts at the size that worked
+    assert len(fake.loaded) - dropped == 4
+    assert all(len(call) <= 4 for call in fake.loaded[dropped:])
+
+
+def test_a_single_unretrievable_source_still_raises():
+    fake = _DroppingGaia(Table({"source_id": [1]}), tolerated=0)
+    client = gaia_xp.GaiaArchive(gaia=fake, logged_in=True, attempts=1)
+    with pytest.raises(RuntimeError, match="archive retrieval"):
+        client.fetch_block([5])

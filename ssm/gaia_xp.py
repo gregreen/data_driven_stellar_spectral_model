@@ -508,6 +508,12 @@ class GaiaArchive:
     wait: float = 20.0
     #: Present so ``download_xp`` records it the same way as the AIP client.
     table_name: str = ARCHIVE_RETRIEVAL
+    #: Largest retrieval the gateway has not dropped yet.  A DataLink call is a
+    #: single request in which the service synthesises one spectrum per source,
+    #: so its duration grows with the number of ids until the gateway cuts the
+    #: connection (~5 minutes).  Once one is dropped the client shrinks and
+    #: splits rather than losing the batch, and keeps the smaller size.
+    batch_cap: Optional[int] = None
     gaia: object = None
     logged_in: bool = False
 
@@ -518,36 +524,59 @@ class GaiaArchive:
             self.gaia = Gaia
 
     # -- plumbing ------------------------------------------------------
-    def _retry(self, what: str, fn):
+    def _retry(self, what: str, fn, attempts: Optional[int] = None):
+        budget = self.attempts if attempts is None else attempts
         last: Optional[Exception] = None
-        for attempt in range(1, self.attempts + 1):
+        for attempt in range(1, budget + 1):
             try:
                 return fn()
             except Exception as exc:  # noqa: BLE001 - the archive raises many types
                 last = exc
-                if attempt == self.attempts:
+                if attempt == budget:
                     break
                 pause = self.wait * attempt
                 log.warning("%s failed (%s); retrying in %.0f s", what, exc, pause)
                 time.sleep(pause)
-        raise RuntimeError(f"{what} failed after {self.attempts} attempts: {last}")
+        raise RuntimeError(f"{what} failed after {budget} attempts: {last}")
 
     def login(self) -> None:
-        """Log the TAP session in; safe to call repeatedly."""
+        """Log the TAP *and* the data-server sessions in; safe to call repeatedly.
+
+        The two are separate sessions in ``astroquery``: ``TapPlus.login`` on the
+        ``Gaia`` object authenticates TAP queries only, while ``load_data`` goes
+        through ``Gaia``'s private data-server client.  Logging in just the first
+        left every DataLink retrieval running as ``user='anonymous'`` -- which is
+        throttled, and answers 500 (``Could not retrieve data from table
+        dl_auxiliary_schema.join_tap_aux``) under moderate load.
+        """
         if self.logged_in:
             return
+        found = _require_credentials(self.credentials)
+        self._retry("Gaia Archive login", lambda: self._login_both(found))
+        self.logged_in = True
+        log.info(
+            "logged in to the Gaia Archive and its data server "
+            "(anonymous retrievals are throttled)"
+        )
+
+    def _login_both(self, credentials: Path) -> None:
+        """TAP first, then the data server with the same credentials."""
         from astroquery.utils.tap.core import TapPlus
 
-        found = _require_credentials(self.credentials)
-        # ``Gaia.login`` also logs into the data server, which sometimes drops the
-        # connection after the TAP login has already succeeded; the TAP session is
-        # all this client needs, so log in through TapPlus directly.
-        self._retry(
-            "Gaia Archive login",
-            lambda: TapPlus.login(self.gaia, credentials_file=str(found)),
+        TapPlus.login(self.gaia, credentials_file=str(credentials))
+        data_server = getattr(self.gaia, "_GaiaClass__gaiadata", None)
+        if data_server is None:  # name mangled differently by another astroquery
+            return
+        TapPlus.login(
+            data_server,
+            user=getattr(self.gaia, "_TapPlus__user", None),
+            password=getattr(self.gaia, "_TapPlus__pwd", None),
         )
-        self.logged_in = True
-        log.info("logged in to the Gaia Archive (anonymous queries are throttled)")
+        if not getattr(data_server, "_TapPlus__isLoggedIn", True):
+            raise RuntimeError(
+                "the Gaia data server did not accept the session; DataLink "
+                "retrievals would run as anonymous and be throttled"
+            )
 
     def tap(self, adql: str):
         """Run a synchronous query; free the result space if a job was created."""
@@ -630,28 +659,72 @@ class GaiaArchive:
 
     # -- step 2: the spectra -------------------------------------------
     def fetch_block(self, source_ids: Sequence[int]):
-        """``(table, label)`` from the archive's DataLink service."""
+        """``(table, label)`` from the archive's DataLink service.
+
+        The requested ids are split into ``batch_cap``-sized retrievals, and a
+        retrieval the gateway drops is halved and retried, so asking for more
+        than the service tolerates costs one slow failure rather than the whole
+        batch.
+        """
         from astropy.table import vstack
 
         self.login()
         ids = [int(i) for i in source_ids]
+        cap = min(self.batch_cap or len(ids), len(ids))
+        tables: List = []
+        for start in range(0, len(ids), cap):
+            tables.extend(self._retrieve(ids[start : start + cap]))
 
-        def fetch():
-            bundle = self.gaia.load_data(
-                ids=ids,
-                retrieval_type=self.retrieval_type,
-                data_structure=self.data_structure,
-                data_release=self.release,
-                verbose=False,
-            )
-            return [element.to_table() for group in bundle.values() for element in group]
-
-        tables = self._retry(f"archive retrieval for {len(ids)} sources", fetch)
         if not tables:
             raise RuntimeError("the archive returned no table")
         table = tables[0] if len(tables) == 1 else vstack(tables)
         log.info("archive delivered %d spectra for %d ids", len(table), len(ids))
         return table, "archive"
+
+    def _retrieve(self, ids: Sequence[int]) -> List:
+        """One DataLink call, halved and retried when the gateway drops it."""
+        try:
+            return self._one_retrieval(ids)
+        except Exception as exc:  # noqa: BLE001 - a dropped connection, a 5xx
+            if len(ids) < 2:
+                raise
+            cap = max(1, len(ids) // 2)
+            self.batch_cap = min(self.batch_cap or cap, cap)
+            log.warning(
+                "the archive dropped a retrieval of %d sources (%s); "
+                "retrying as %d + %d and keeping the smaller size",
+                len(ids),
+                exc,
+                cap,
+                len(ids) - cap,
+            )
+            tables: List = []
+            for piece in (ids[:cap], ids[cap:]):
+                tables.extend(self._retrieve(piece))
+            return tables
+
+    def _one_retrieval(self, ids: Sequence[int]) -> List:
+        """The DataLink request itself, with a short retry budget on purpose.
+
+        Retrying a request that is simply too large only wastes the gateway's
+        time, so this is tried twice; :meth:`_retrieve` does the splitting.
+        """
+
+        def fetch():
+            bundle = self.gaia.load_data(
+                ids=[int(i) for i in ids],
+                retrieval_type=self.retrieval_type,
+                data_structure=self.data_structure,
+                data_release=self.release,
+                verbose=False,
+            )
+            return [
+                element.to_table() for group in bundle.values() for element in group
+            ]
+
+        return self._retry(
+            f"archive retrieval for {len(ids)} sources", fetch, attempts=min(2, self.attempts)
+        )
 
     # -- extras --------------------------------------------------------
     def parallaxes(self, source_ids: Sequence[int]):
