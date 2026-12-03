@@ -207,12 +207,19 @@ def prefetch_parallel(
     idle_timeout: float = IDLE_TIMEOUT,
     client_factory=None,
     client_kwargs: Optional[Dict] = None,
+    progress=None,
+    report_every: float = 60.0,
 ) -> int:
     """Fill ``cache_dir`` with these ids using every provider at once.
 
     Returns the number of distinct ids present in the cache afterwards.  The
     caller then runs :func:`ssm.gaia_xp.download_xp`, which finds them cached and
     only merges.
+
+    ``progress`` is called with the number of ids cached so far every
+    ``report_every`` seconds while the workers run.  A batch can take hours (the
+    archive serves ten spectra per call), so a caller that only hears about the
+    batch when it ends looks stalled for most of the run.
     """
     ids = np.asarray(sorted({int(i) for i in ids}), dtype=np.int64)
     plans = parse_plan(plan)
@@ -242,6 +249,8 @@ def prefetch_parallel(
             idle_timeout=idle_timeout, client_factory=client_factory,
             client_kwargs=client_kwargs, verbose=False,
         )
+        if progress is not None:
+            progress(count_cached(Path(cache_dir), ids))
     else:
         context = multiprocessing.get_context("spawn")
         work = context.Queue()
@@ -273,12 +282,18 @@ def prefetch_parallel(
                 process.start()
                 processes.append(process)
                 worker_id += 1
-        for process in processes:
-            process.join()
+        # Wait, reporting as the sidecars appear: a batch is often hours long and
+        # the caller needs to know it is making progress, not stuck.
+        while True:
+            alive = [p for p in processes if p.is_alive()]
+            if not alive:
+                break
+            alive[0].join(timeout=report_every)
+            if progress is not None and any(p.is_alive() for p in processes):
+                progress(count_cached(Path(cache_dir), ids))
 
     log.info("prefetch finished in %.1f s", time.time() - started)
     return count_cached(Path(cache_dir), ids)
-
 
 def count_cached(cache_dir: Path, ids: Sequence[int]) -> int:
     """How many of ``ids`` are present in ``cache_dir`` (sidecar scan only)."""

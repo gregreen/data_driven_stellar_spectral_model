@@ -655,3 +655,18 @@ def test_a_job_that_cannot_be_deleted_is_not_reported_as_freed():
         [{"id": "done", "phase": "COMPLETED", "creation": _minutes_ago(120)}]
     )
     assert client.drain_stale_jobs() == []
+
+
+def test_prefetch_reports_progress_while_it_works(tmp_path):
+    """A batch can take hours; the caller must hear about it before it ends."""
+    from ssm.xp_dispatch import prefetch_parallel
+
+    seen = []
+    prefetch_parallel(
+        [1, 2, 3],
+        plan="aip:1:3",
+        cache_dir=tmp_path,
+        client_factory=lambda *a, **k: _IdClient(),
+        progress=seen.append,
+    )
+    assert seen and seen[-1] == 3

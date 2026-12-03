@@ -55,6 +55,36 @@ def free_gb(path: Path) -> float:
     return shutil.disk_usage(path).free / 1e9
 
 
+def write_progress(done: int, total: int, baseline: int, started: float,
+                   batch_size: int, gained: int) -> None:
+    """Record where the harvest stands, so a watcher never has to guess.
+
+    Called both when a batch finishes and, through ``prefetch_parallel``'s
+    progress hook, every minute while it runs: a batch of 4000 ids can take hours
+    because the archive serves ten spectra per call, and a file that only changes
+    at batch boundaries looks exactly like a dead harvest.
+    """
+    elapsed = time.time() - started
+    PROGRESS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PROGRESS_PATH.write_text(
+        json.dumps(
+            {
+                "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "stored": done,
+                "total": int(total),
+                "fraction": done / total,
+                "missing": int(total - done),
+                "elapsed_hours": elapsed / 3600.0,
+                "rate_per_hour": (done - baseline) / (elapsed / 3600.0) if elapsed else 0.0,
+                "last_batch": batch_size,
+                "last_batch_gained": gained,
+                "free_gb": free_gb(ROOT),
+            },
+            indent=2,
+        )
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", type=int, default=0, help="seed of the catalog order")
@@ -105,6 +135,13 @@ def main() -> int:
 
         batch = pending[: args.batch]
         before = len(have)
+
+        def report(cached: int) -> None:
+            """Mid-batch progress: how many of this batch have landed so far."""
+            write_progress(
+                before + cached, total, baseline, started, len(batch), cached
+            )
+
         try:
             prefetch_parallel(
                 batch,
@@ -112,6 +149,7 @@ def main() -> int:
                 cache_dir=CACHE_DIR,
                 idle_timeout=90.0,
                 client_kwargs={"attempts": args.attempts, "wait": args.retry_wait},
+                progress=report,
             )
         except Exception as exc:  # noqa: BLE001 - a batch must not end the harvest
             # The supervisor restarts this script if it ever dies; this keeps the
@@ -129,24 +167,7 @@ def main() -> int:
         done = len(have)
         elapsed = time.time() - started
 
-        PROGRESS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        PROGRESS_PATH.write_text(
-            json.dumps(
-                {
-                    "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "stored": done,
-                    "total": int(total),
-                    "fraction": done / total,
-                    "missing": int(total - done),
-                    "elapsed_hours": elapsed / 3600.0,
-                    "rate_per_hour": (done - baseline) / (elapsed / 3600.0) if elapsed else 0.0,
-                    "last_batch": len(batch),
-                    "last_batch_gained": gained,
-                    "free_gb": free_gb(ROOT),
-                },
-                indent=2,
-            )
-        )
+        write_progress(done, total, baseline, started, len(batch), gained)
         rate = (done - baseline) / (elapsed / 3600.0) if elapsed else 0.0
         eta = (total - done) / rate if rate > 0 else float("inf")
         print(
