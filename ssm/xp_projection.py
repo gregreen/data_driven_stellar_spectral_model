@@ -6,7 +6,7 @@ What the operator is
 W m^-2 nm^-1) to the DR4 BP/RP coefficient vector ``c``.  Measured on real
 spectra (see ``scripts/check_simulator_linearity.py``) the map is **affine**::
 
-    S(f) = P f + b ,    |b| ~ 1 coefficient unit
+    S(f) = P f + b,    |b| ~ 1 coefficient unit
 
 with ``P`` linear to ~1e-9 relative.  ``b`` is about 1e-8 of the coefficient
 vector of a G=15 star, so it is negligible and is absorbed by the
