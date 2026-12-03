@@ -9,15 +9,18 @@ four stellar parameters, its distance, and two dust parameters:
 
 $$
 \ln f_\lambda(\lambda \mid \theta, \ln r, E, \xi)
-  = \ln F_\lambda(\lambda \mid \theta)
-  - 2\ln\!\left(\frac{r}{1\ \mathrm{kpc}}\right)
-  - A(\lambda \mid E, \xi),
+  = \ln F_\lambda(\lambda \mid \theta) -
+    2\ \ln\left(\frac{r}{1\ \mathrm{kpc}}\right) -
+    A(\lambda \mid E, \xi),
 \qquad
-A(\lambda \mid E,\xi) = E\,R(\lambda\mid\xi),
 $$
 
 $$
-R(\lambda \mid \xi) = \exp\!\big[\ln R_0(\lambda) + \xi\,\Delta\ln R(\lambda)\big].
+A(\lambda \mid E,\xi) = E\ R(\lambda\mid\xi),
+$$
+
+$$
+R(\lambda \mid \xi) = \exp\big[\ln R_0(\lambda) + \xi\,\Delta\ln R(\lambda)\big].
 $$
 
 * $\theta = \big(5\ln(T_\mathrm{eff}/5000\,\mathrm{K}),\ [\mathrm{Fe/H}],\ \log g,\ [\alpha/\mathrm{Fe}]\big)$
