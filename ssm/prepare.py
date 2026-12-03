@@ -37,7 +37,8 @@ from typing import Dict, List
 import numpy as np
 
 from . import io, registry
-from .config import PRIORS_PATH, survey_meta_path, survey_path
+from .config import INTERIM_DIR, PRIORS_PATH, survey_meta_path, survey_path
+from .blocks import BlockStore
 from .priors import load_priors
 from .surveys.base import SurveySpec, any_band_valid, default_cuts
 from .tap import TAPClient, position_upload
@@ -183,17 +184,34 @@ def prepare_survey(
     if max_blocks is not None:
         blocks = blocks[:max_blocks]
 
-    tables = []
+    # Every block's raw answer is written to its own file as soon as it arrives,
+    # so a crash at block 20000 of 21254 costs one block, not the run -- and a
+    # restart does not touch the archive again for the blocks already done.
+    store = BlockStore(INTERIM_DIR / "surveys", key)
     fetch = _survey_fetch(key)
+    already = store.count()
+    if already:
+        log.info("%s: resuming with %d/%d blocks already on disk", key, already, len(blocks))
+
+    started = time.time()
+    fetched = 0
     for i, idx in enumerate(blocks):
-        log.info("%s block %d/%d (%d stars)", key, i + 1, len(blocks), len(idx))
-        if fetch is not None:
-            tables.append(
-                fetch(client, idx, priors["ra"][idx], priors["dec"][idx], spec, force=force)
+        if store.done(i) and not force:
+            continue
+        if store.count() and (i % 25 == 0 or i == len(blocks) - 1):
+            finished = store.count()
+            elapsed = time.time() - started
+            rate = fetched / elapsed if elapsed > 0 else 0.0
+            remaining = (len(blocks) - finished) / rate if rate > 0 else float("inf")
+            log.info(
+                "%s: %d/%d blocks on disk, %.1f blocks/s, ~%.0f min left",
+                key, finished, len(blocks), rate, remaining / 60.0,
             )
+        if fetch is not None:
+            table = fetch(client, idx, priors["ra"][idx], priors["dec"][idx], spec, force=force)
         elif spec.gaia_id_col:
             adql = gaia_id_adql(spec, priors["source_id"][idx])
-            tables.append(client.query(adql, force=force))
+            table = client.query(adql, force=force)
         else:
             upload = position_upload(
                 idx,
@@ -202,11 +220,15 @@ def prepare_survey(
                 spec.max_separation_arcsec / 3600.0,
             )
             adql = positional_adql(spec)
-            tables.append(client.query(adql, uploads={"priors": upload}, force=force))
+            table = client.query(adql, uploads={"priors": upload}, force=force)
+        store.write(i, _plain(table) if len(table) else {}, n_stars=len(idx))
+        fetched += 1
+        if fetched % 50 == 0:
+            log.info("%s block %d/%d (%d stars, %d rows)", key, i + 1, len(blocks), len(idx), len(table))
 
-    raw = _stack(tables)
+    raw = store.stack()
     n_downloaded = len(next(iter(raw.values()))) if raw else 0
-    log.info("%s: %d rows downloaded", key, n_downloaded)
+    log.info("%s: %d rows downloaded over %d blocks", key, n_downloaded, store.count())
 
     if n_downloaded == 0:
         raise RuntimeError(

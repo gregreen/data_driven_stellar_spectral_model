@@ -1,0 +1,175 @@
+"""Download XP spectra for every harmonized star, in pseudorandom order.
+
+Why a harvester rather than plain ``ssm download-xp``: the catalog has 10.6
+million stars, each spectrum costs about 44 KB, so the finished store is ~0.5 TB.
+``download-xp`` merges into one HDF5 file, which at that size means rewriting
+hundreds of gigabytes after every restart.  Here each batch lands in its own
+cached block (the format ``download-xp`` already writes) and progress is read
+back from the block sidecars, so a restart costs nothing and no enormous file is
+ever rewritten.  ``ssm download-xp`` can still merge blocks later, in slices.
+
+Order matters.  ``harmonized_order(seed)`` is a fixed pseudorandom permutation, so
+at every moment the set already downloaded is a uniform random sample of the
+catalog -- never the sky-ordered or brightness-ordered head of it -- and the run
+can be stopped at any point with an unbiased partial dataset in hand.
+
+    nohup python scripts/xp_harvest.py --hours 168 > /tmp/xp_harvest.log 2>&1 &
+
+It is safe to stop and restart at any time: the next invocation recomputes the
+missing set from the block sidecars and continues from the same place in the
+order.  Guards: it pauses when the archive gives nothing for a while, and it stops
+if free disk falls below ``--min-free-gb``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+CACHE_DIR = ROOT / "data" / "raw" / "gaia_xp" / "harvest_blocks"
+ORDER_PATH = ROOT / "data" / "raw" / "gaia_xp" / "harmonized_order.npy"
+PROGRESS_PATH = ROOT / "data" / "raw" / "gaia_xp" / "harvest_progress.json"
+
+
+def stored_ids(cache_dir: Path) -> set:
+    """Every id already in the cache, from the small sidecar files."""
+    found = set()
+    if not cache_dir.exists():
+        return found
+    for sidecar in cache_dir.glob("block_*.ids.npy"):
+        try:
+            found.update(int(i) for i in np.load(sidecar))
+        except Exception:  # noqa: BLE001 - a damaged sidecar just means less known
+            continue
+    return found
+
+
+def free_gb(path: Path) -> float:
+    return shutil.disk_usage(path).free / 1e9
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seed", type=int, default=0, help="seed of the catalog order")
+    parser.add_argument("--batch", type=int, default=10000, help="ids per iteration")
+    parser.add_argument("--plan", default="aip:3:1000,archive:1:6")
+    parser.add_argument("--hours", type=float, default=168.0, help="give up after this long")
+    parser.add_argument("--pause", type=float, default=30.0, help="seconds between batches")
+    parser.add_argument("--min-free-gb", type=float, default=100.0)
+    parser.add_argument("--max-empty", type=int, default=6, help="empty batches before backing off")
+    parser.add_argument("--attempts", type=int, default=3, help="retries per request, short on purpose")
+    parser.add_argument("--retry-wait", type=float, default=20.0)
+    args = parser.parse_args()
+
+    from ssm.priors import harmonized_order
+    from ssm.xp_dispatch import prefetch_parallel
+
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if ORDER_PATH.exists():
+        order = np.load(ORDER_PATH)
+    else:
+        print(f"{time.strftime('%H:%M:%S')} building the pseudorandom order (seed {args.seed})", flush=True)
+        order = harmonized_order(args.seed)
+        np.save(ORDER_PATH, order)
+    total = len(order)
+    print(f"{time.strftime('%H:%M:%S')} {total} stars in the catalog order", flush=True)
+
+    baseline = len(stored_ids(CACHE_DIR))
+    if baseline:
+        print(f"{time.strftime('%H:%M:%S')} resuming with {baseline} stars already stored", flush=True)
+
+    deadline = time.time() + 3600.0 * args.hours
+    empty_streak = 0
+    started = time.time()
+
+    while time.time() < deadline:
+        if free_gb(ROOT) < args.min_free_gb:
+            print(f"{time.strftime('%H:%M:%S')} stopping: free space below {args.min_free_gb} GB", flush=True)
+            break
+
+        have = stored_ids(CACHE_DIR)
+        missing_mask = ~np.isin(order, list(have)) if have else np.ones(total, dtype=bool)
+        # Preserving the order of ``order`` is what keeps the downloaded prefix an
+        # unbiased random subset.
+        pending = order[missing_mask]
+        if not len(pending):
+            print(f"{time.strftime('%H:%M:%S')} complete: all {total} stars are on disk", flush=True)
+            break
+
+        batch = pending[: args.batch]
+        before = len(have)
+        try:
+            prefetch_parallel(
+                batch,
+                plan=args.plan,
+                cache_dir=CACHE_DIR,
+                idle_timeout=90.0,
+                client_kwargs={"attempts": args.attempts, "wait": args.retry_wait},
+            )
+        except Exception as exc:  # noqa: BLE001 - a batch must not end the harvest
+            # The supervisor restarts this script if it ever dies; this keeps the
+            # common cases (no credentials, archive refusing, a worker crash) from
+            # needing that, so the run keeps making progress on its own.
+            print(f"{time.strftime('%H:%M:%S')} batch failed: {type(exc).__name__}: {exc}", flush=True)
+            empty_streak += 1
+            time.sleep(min(600.0, args.pause * (2 ** empty_streak)))
+            if empty_streak >= args.max_empty:
+                print(f"{time.strftime('%H:%M:%S')} stopping after repeated batch failures", flush=True)
+                break
+            continue
+        have = stored_ids(CACHE_DIR)
+        gained = len(have) - before
+        done = len(have)
+        elapsed = time.time() - started
+
+        PROGRESS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        PROGRESS_PATH.write_text(
+            json.dumps(
+                {
+                    "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "stored": done,
+                    "total": int(total),
+                    "fraction": done / total,
+                    "missing": int(total - done),
+                    "elapsed_hours": elapsed / 3600.0,
+                    "rate_per_hour": (done - baseline) / (elapsed / 3600.0) if elapsed else 0.0,
+                    "last_batch": len(batch),
+                    "last_batch_gained": gained,
+                    "free_gb": free_gb(ROOT),
+                },
+                indent=2,
+            )
+        )
+        rate = (done - baseline) / (elapsed / 3600.0) if elapsed else 0.0
+        eta = (total - done) / rate if rate > 0 else float("inf")
+        print(
+            f"{time.strftime('%H:%M:%S')} {done}/{total} stored "
+            f"({100.0 * done / total:.3f}%), this batch +{gained}/{len(batch)}, "
+            f"{rate:.0f}/h, eta {eta:.1f} h, free {free_gb(ROOT):.0f} GB",
+            flush=True,
+        )
+
+        if gained == 0:
+            empty_streak += 1
+            backoff = min(600.0, args.pause * (2 ** empty_streak))
+            print(f"{time.strftime('%H:%M:%S')} nothing came back; backing off {backoff:.0f} s", flush=True)
+            time.sleep(backoff)
+            if empty_streak >= args.max_empty:
+                print(f"{time.strftime('%H:%M:%S')} providers are down; stopping for now", flush=True)
+                break
+        else:
+            empty_streak = 0
+            time.sleep(args.pause)
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

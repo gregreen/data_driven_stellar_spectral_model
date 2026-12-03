@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 
+import h5py
 import numpy as np
 import pytest
 from astropy.table import Table
@@ -426,3 +427,81 @@ def test_an_already_complete_sample_makes_no_request(tmp_path):
     gaia_xp.download_xp([7], out=out, client=client, keep_raw=False)
     gaia_xp.download_xp([7], out=out, client=client, keep_raw=False)
     assert len(client.calls) == 1
+
+
+def test_deliveries_are_stored_as_hdf5_not_ascii_votable(tmp_path):
+    """keep_raw must not inflate a binary delivery into text (see write_delivery)."""
+    import os
+
+    table = _delivery_table(n=200, n_coeff=51)
+    path = gaia_xp.write_delivery(tmp_path / "block_0000.h5", table)
+
+    assert path.suffix == ".h5"
+    with h5py.File(path, "r") as handle:
+        assert handle.attrs["n_rows"] == 200
+        assert list(handle.attrs["columns"][:3]) == [
+            b"source_id",
+            b"solution_id",
+            b"bp_coefficients",
+        ]
+        # array columns keep the delivered shape and width
+        assert handle["bp_coefficients"].shape == (200, 51)
+        assert handle["bp_coefficients"].dtype == np.dtype("f4")
+        assert handle["bp_coefficient_correlations"].shape == (200, 51 * 51)
+
+    # the point of the change: the bytes on disk are the delivered numbers
+    n_values = 200 * ((51 + 51 + 51 * 51) + (55 + 55 + 55 * 55))
+    assert os.path.getsize(path) < 1.2 * n_values * 4
+
+
+def test_download_xp_keeps_raw_blocks_as_hdf5(tmp_path, monkeypatch):
+    monkeypatch.setattr(gaia_xp, "RAW_DIR", tmp_path / "raw")
+    out = tmp_path / "xp.h5"
+    gaia_xp.download_xp([1, 2], out=out, client=_IdClient(), keep_raw=True)
+    raw_dir = tmp_path / "raw" / "gaia_xp" / "gaiadr4"
+    kept = list(raw_dir.glob("delivery_*.h5"))
+    assert kept, "the delivered table should be kept as HDF5"
+    assert not list(raw_dir.glob("*.vot")), "no ASCII VOTable any more"
+    # the name carries the provider and a digest of the ids, so two providers
+    # (or two workers) never overwrite each other's delivery
+    assert kept[0].name.startswith("delivery_")
+    assert len(kept[0].stem.split("_")) == 4
+
+
+def test_ragged_deliveries_are_padded_and_their_lengths_kept(tmp_path):
+    """A row whose arrays differ in length cannot share one HDF5 dataset."""
+    from ssm import io as ssm_io
+
+    table = Table()
+    table["source_id"] = np.array([1, 2], dtype=np.int64)
+    table["bp_coefficients"] = np.array(
+        [np.zeros(3, "f4"), np.arange(5, dtype="f4")], dtype=object
+    )
+    path = gaia_xp.write_delivery(tmp_path / "block_0000.h5", table)
+
+    stored = ssm_io.read_h5(path)  # plain datasets: the shared reader handles them
+    assert stored["source_id"].tolist() == [1, 2]
+    assert stored["bp_coefficients"].shape == (2, 5)
+    assert stored["bp_coefficients.lengths"].tolist() == [3, 5]
+    assert np.isnan(stored["bp_coefficients"][0, 3])
+
+
+def test_masked_columns_keep_their_mask(tmp_path):
+    table = _delivery_table(n=3, n_coeff=4)
+    table["spec_proc_flag"] = np.ma.array(
+        [2, 2, 2], mask=[False, True, False], dtype=np.int64
+    )
+    path = gaia_xp.write_delivery(tmp_path / "block_0000.h5", table)
+    with h5py.File(path, "r") as handle:
+        assert handle["spec_proc_flag.masked"][:].tolist() == [False, True, False]
+
+
+def test_narrowing_to_float32_only_happens_when_it_is_lossless(tmp_path):
+    table = Table()
+    table["exact"] = np.zeros((2, 2), dtype=np.float64)  # exactly representable
+    table["inexact"] = np.full((2, 2), 0.1, dtype=np.float64)
+    table["inexact"][0, 0] = 1.0 / 3.0
+    path = gaia_xp.write_delivery(tmp_path / "d.h5", table)
+    with h5py.File(path, "r") as handle:
+        assert handle["exact"].dtype == np.dtype("f4")
+        assert handle["inexact"].dtype == np.dtype("f8")

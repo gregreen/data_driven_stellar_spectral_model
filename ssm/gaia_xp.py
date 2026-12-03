@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import h5py
 import numpy as np
 
 from . import io as ssm_io
@@ -220,6 +221,8 @@ class GaiaDDS:
 
     token: str
     release: str = DEFAULT_RELEASE
+    #: Short tag used when naming kept delivery files.
+    name: str = "aip"
     #: Data product requested from the delivery service.
     table_name: str = DELIVERY_TABLE
     #: ADQL table queried for the source ids (must expose ``source_id``).
@@ -490,6 +493,9 @@ class GaiaArchive:
     asynchronous job is deleted as soon as its rows have been read.
     ``launch_job`` is synchronous and stores nothing.
     """
+
+    #: Short tag used when naming kept delivery files.
+    name: str = "archive"
 
     credentials: Optional[Path] = None
     release: str = ARCHIVE_RELEASE
@@ -818,6 +824,83 @@ def _chunks(values: Sequence[int], size: int) -> List[Sequence[int]]:
     return [values[i : i + size] for i in range(0, len(values), size)]
 
 
+def write_delivery(path: Path, table, compression: str = "gzip") -> Path:
+    """Store a delivered table as HDF5, column for column.
+
+    The service already sends binary (a VOTable with base64 float32 arrays), so
+    re-serializing it as *text* VOTable inflated the kept copies by ~5x -- 62 KB
+    per spectrum where the wire had 13.  Two things are done differently here:
+
+    * array columns keep the shape and width the service used.  ``astropy``'s own
+      HDF5 writer refuses these object columns outright, and ``table_to_arrays``
+      squares the packed correlations into an ``n x n`` float64 matrix, doubles
+      the delivered bytes and turns 1275 numbers into 2601;
+    * ``compression`` (gzip, shuffled) is cheap and the correlations compress well.
+
+    Columns whose rows are arrays of differing length cannot share one dataset;
+    those are padded and accompanied by an ``<name>.lengths`` dataset.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as handle:
+        handle.attrs["n_rows"] = len(table)
+        handle.attrs["columns"] = np.asarray(list(table.colnames), dtype="S")
+        for name in table.colnames:
+            values, masked = _column_values(table[name])
+            if masked is not None:
+                _dataset(handle, f"{name}.masked", masked, compression)
+            if values.ndim == 1 and values.dtype == object:
+                rows = [np.asarray(v) for v in values]
+                lengths = np.array([r.size for r in rows], dtype="i4")
+                if rows and (lengths == lengths[0]).all():
+                    stacked = np.stack([r.reshape(-1) for r in rows])
+                    _dataset(handle, name, stacked, compression)
+                else:  # ragged: pad with NaN and keep the true lengths
+                    width = int(lengths.max()) if lengths.size else 0
+                    dtype = np.result_type(*[r.dtype for r in rows]) if rows else "f4"
+                    padded = np.full((len(rows), width), np.nan, dtype=dtype)
+                    for i, row in enumerate(rows):
+                        padded[i, : row.size] = row.reshape(-1)
+                    _dataset(handle, name, padded, compression)
+                    _dataset(handle, f"{name}.lengths", lengths, compression)
+            else:
+                _dataset(handle, name, values, compression)
+    return path
+
+
+def _column_values(column) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """A column as a plain array, plus the mask that had to be filled in.
+
+    Integer columns cannot hold NaN, so masked entries take the column's own
+    ``fill_value`` and the mask is kept beside them.
+    """
+    values = column
+    mask = getattr(values, "mask", None)
+    if mask is not None and np.any(mask):
+        fill = getattr(values, "fill_value", 0)
+        return np.asarray(values.filled(fill)), np.asarray(mask, dtype=bool)
+    return np.asarray(values), None
+
+
+def _dataset(handle, name: str, array: np.ndarray, compression: str | None):
+    array = np.asarray(array)
+    if array.dtype.kind == "U":
+        array = array.astype("S")
+    elif array.dtype == object:
+        array = array.astype(h5py.special_dtype(vlen=str))
+    elif array.dtype == np.float64 and np.array_equal(
+        array.astype("f4"), array, equal_nan=True
+    ):
+        # the service sends float32; the VOTable reader widens array columns to
+        # float64.  Narrow back when nothing is lost -- it halves the file.
+        array = array.astype("f4")
+    kwargs = {"compression": compression, "shuffle": True} if compression else {}
+    if array.ndim == 0:
+        kwargs.pop("compression", None)
+        kwargs.pop("shuffle", None)
+    return handle.create_dataset(name, data=array, **kwargs)
+
+
 def _block_source_ids(path: Path) -> np.ndarray:
     """The source ids held by one cached block, read as cheaply as possible."""
     sidecar = path.with_name(path.stem + ".ids.npy")
@@ -905,6 +988,8 @@ def download_xp(
     source: str = SOURCE_AIP,
     credentials: Optional[Path] = None,
     map_ids: bool = False,
+    plan: Optional[str] = None,
+    client_factory=None,
     client: object = None,
 ) -> Path:
     """Download the XP continuous-mean-spectrum product for ``source_ids``.
@@ -958,10 +1043,10 @@ def download_xp(
     log.info("%d of the requested sources are not on disk yet", len(wanted))
 
     mapping: Optional[Dict[str, np.ndarray]] = None
+    map_path = out.parent / f"{out.stem}_map.npz"
     if map_ids:
         # The DR3 -> DR4 translation is a long series of TAP queries, so it is
         # cached next to the output and reused whenever it covers what we need.
-        map_path = out.parent / f"{out.stem}_map.npz"
         stored: Dict[str, np.ndarray] = {}
         if map_path.exists() and not force:
             with np.load(map_path) as cached_map:
@@ -1003,6 +1088,24 @@ def download_xp(
     pieces: List[Dict[str, np.ndarray]] = []
     if existing is not None:
         pieces.append(existing)
+
+    # Optional: fill the cache from several providers at once.  The recovery step
+    # below then finds those batches like any other cached block, so what is left
+    # for this process to fetch sequentially is only what every provider failed
+    # to deliver.
+    if plan and wanted:
+        from .xp_dispatch import prefetch_parallel
+
+        prefetch_parallel(
+            sorted(wanted),
+            plan=plan,
+            cache_dir=cache_dir,
+            release=release,
+            credentials=credentials,
+            map_path=map_path if map_ids else None,
+            client_factory=client_factory,
+        )
+
     if wanted and not force:
         reused = cached_pieces(cache_dir, sorted(wanted))
         if reused:
@@ -1039,9 +1142,12 @@ def download_xp(
         if keep_raw:
             raw_dir = RAW_DIR / "gaia_xp" / release
             raw_dir.mkdir(parents=True, exist_ok=True)
-            path = raw_dir / f"block_{i:04d}.vot"
-            table.write(path, format="votable", overwrite=True)
-            log.info("kept the raw delivery at %s", path)
+            provider = getattr(client, "name", "") or type(client).__name__.lstrip(
+                "_"
+            ).lower()
+            path = raw_dir / f"delivery_{provider}_{i:04d}_{digest}.h5"
+            write_delivery(path, table)
+            log.info("kept the delivered table at %s", path)
         try:
             piece = table_to_arrays(table)
         except Exception as exc:  # noqa: BLE001

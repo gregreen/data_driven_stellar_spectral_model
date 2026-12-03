@@ -139,6 +139,21 @@ def sample_harmonized_ids(
     return np.asarray(ids[coin], dtype=np.int64)
 
 
+def harmonized_order(seed: int = 0, harmonized: Path = HARMONIZED_CATALOG) -> np.ndarray:
+    """Every catalog id, in a deterministic pseudorandom order.
+
+    Sorting would put the whole catalog in sky order, and downloading a prefix of
+    that would bias any partial result towards one region of the sky.  A fixed
+    permutation instead means that *any* prefix is a uniform random sample, so a
+    half-finished download is usable as-is.  ``np.random.default_rng(seed)`` is
+    reproducible across releases of numpy, so the order is a stable property of
+    the seed rather than of the machine.
+    """
+    ids = _read_harmonized_ids(harmonized)
+    rng = np.random.default_rng(seed)
+    return np.asarray(ids[rng.permutation(len(ids))], dtype=np.int64)
+
+
 def build_priors(
     n_stars: int = 2000,
     block_size: int = 500,

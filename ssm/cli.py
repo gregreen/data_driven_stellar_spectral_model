@@ -163,6 +163,7 @@ def cmd_download_xp(args):
         print(f"stars        : {len(ids)}")
         print(f"on disk      : {on_disk} (in {out.name})")
         print(f"to fetch     : {len(ids) - on_disk}")
+        print(f"providers    : {args.providers or 'sequential'}")
         print(f"blocks       : {-(-(len(ids) - on_disk) // args.block_size)} x {args.block_size}")
         print(f"output       : {out}")
         if args.source == SOURCE_ARCHIVE and args.ids_are == "dr3":
@@ -193,6 +194,7 @@ def cmd_download_xp(args):
         max_rows=args.block_size,
         force=args.force,
         cancel_pending=args.cancel_pending,
+        plan=args.providers or None,
         **kwargs,
     )
     print(f"wrote {path}")
@@ -476,6 +478,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="draw this many stars at random from the harmonized catalog",
     )
     sp.add_argument("--seed", type=int, default=0, help="seed for --sample")
+    sp.add_argument(
+        "--providers",
+        type=str,
+        default="aip:3:1000,archive:1:6",
+        help="provider plan, name:workers:block per provider, comma separated "
+        "(default: aip:3:1000,archive:1:6; use '' to fetch sequentially)",
+    )
     sp.add_argument(
         "--ids-are",
         choices=["dr3", "dr4"],
