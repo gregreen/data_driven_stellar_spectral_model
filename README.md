@@ -198,6 +198,25 @@ ssm merge-xp --pattern 'data/raw/gaia_xp/xp_sample_*_shard*.h5' --out data/raw/g
 ssm download-parallaxes --ids-file data/raw/gaia_xp/xp_sample_16384_ids.npy
 ```
 
+**It only asks for what is missing.**  The output file and its per-block caches
+are treated as one store: each run compares the requested sources against what is
+already there and requests the difference, so an interrupted download resumes by
+itself and a later, larger sample only pays for the new stars.  Asking for a set
+that is already complete makes no request at all.  `--dry-run` prints the
+arithmetic before anything happens:
+
+```console
+$ ssm download-xp --sample 16384 --dry-run
+stars        : 16384
+on disk      : 15241 (in xp_sample_16384.h5)
+to fetch     : 1143
+```
+
+`--force` throws that away and re-downloads everything.  When the ids in
+`--ids-file` are already Gaia DR4 (for example a top-up list taken from an
+existing file), add `--ids-are dr4` so they are not run through the DR3 -> DR4
+translation.
+
 **Speed, measured.**  The archive serves DR4 XP only through DataLink and costs
 **30-60 s per spectrum** (43 s for one star, 143 s for five, a 5-minute gateway
 timeout for twenty) whatever the file format or data structure, so 16 384 stars

@@ -818,6 +818,80 @@ def _chunks(values: Sequence[int], size: int) -> List[Sequence[int]]:
     return [values[i : i + size] for i in range(0, len(values), size)]
 
 
+def _block_source_ids(path: Path) -> np.ndarray:
+    """The source ids held by one cached block, read as cheaply as possible."""
+    sidecar = path.with_name(path.stem + ".ids.npy")
+    if sidecar.exists():
+        return np.load(sidecar)
+    try:
+        import h5py
+
+        with h5py.File(path, "r") as handle:
+            if "source_id" in handle:
+                return np.asarray(handle["source_id"][:], dtype=np.int64)
+    except Exception:  # noqa: BLE001 - a damaged cache is simply not a cache
+        log.warning("could not read the source ids of %s", path)
+    return np.zeros(0, dtype=np.int64)
+
+
+def _subset(piece: Dict[str, np.ndarray], mask: np.ndarray) -> Dict[str, np.ndarray]:
+    """Rows of a piece selected by a boolean mask (ignoring scalar columns)."""
+    out = {}
+    for key, value in piece.items():
+        if getattr(value, "shape", ()) and value.shape[0] == len(mask):
+            out[key] = value[mask]
+        else:
+            out[key] = value
+    return out
+
+
+def _read_piece(path: Path) -> Optional[Dict[str, np.ndarray]]:
+    """A stored XP file as a plain dict, or ``None`` when it is absent."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    piece = ssm_io.read_h5(path)
+    piece.pop("__attrs__", None)
+    return piece
+
+
+def cached_pieces(
+    cache_dir: Path, wanted: Sequence[int]
+) -> List[Dict[str, np.ndarray]]:
+    """Cached blocks that hold at least one of ``wanted``, trimmed to those rows.
+
+    This is what makes a re-run incremental: spectra downloaded by an earlier,
+    differently-blocked run are reused instead of requested again.
+    """
+    wanted_set = set(int(i) for i in wanted)
+    pieces: List[Dict[str, np.ndarray]] = []
+    if not cache_dir.exists() or not wanted_set:
+        return pieces
+    for path in sorted(cache_dir.glob("block_*.h5")):
+        ids = _block_source_ids(path)
+        if not ids.size or not wanted_set.intersection(ids.tolist()):
+            continue
+        piece = _read_piece(path)
+        if piece is None or "source_id" not in piece:
+            continue
+        mask = np.isin(np.asarray(piece["source_id"]), list(wanted_set))
+        pieces.append(_subset(piece, mask))
+    return pieces
+
+
+def stored_source_ids(path: Path, column: str = "source_id") -> np.ndarray:
+    """Ids already written to an XP file (empty when it does not exist).
+
+    ``column`` selects which id space to read: ``source_id`` is the DR4 id, while
+    ``dr3_source_id`` lets an archive run compare against the DR3 ids it was
+    asked for.
+    """
+    piece = _read_piece(path)
+    if piece is None or column not in piece:
+        return np.zeros(0, dtype=np.int64)
+    return np.asarray(piece[column], dtype=np.int64)
+
+
 def download_xp(
     source_ids: Sequence[int],
     *,
@@ -841,16 +915,20 @@ def download_xp(
     translation first and the output carries ``dr3_source_id`` alongside the DR4
     ``source_id``.
 
+    **The download is incremental.**  ``out`` and the per-block caches next to it
+    are one store: whatever is already there is kept, and only the requested
+    sources that are absent are requested from the service.  So running this
+    again after an interruption, or asking for a larger sample later, fetches
+    just the gap -- and asking for a set that is already complete does nothing at
+    all.  ``force`` throws that away and re-downloads everything.
+
     ``token`` is the token itself; when it is ``None`` :func:`load_token` runs.
     Blocks are cut at ``max_rows``.  A block that fails is logged and skipped, so
     one busy moment does not throw away the rest; every successful block is
-    cached in ``<out>_blocks/block_XXXX_<hash>.h5`` and reused by a later run
-    (``force`` ignores the cache).
+    cached in ``<out>_blocks/block_XXXX_<hash>.h5`` (with a ``.ids.npy`` sidecar
+    so the next inventory is a directory scan).
     """
     out = Path(out) if out is not None else RAW_DIR / "gaia_xp" / f"{release}.h5"
-    if out.exists() and not force:
-        log.info("%s exists; use --force to rebuild", out)
-        return out
 
     ids = np.asarray(sorted({int(i) for i in source_ids}), dtype=np.int64)
     if client is None:
@@ -860,50 +938,99 @@ def download_xp(
             # ``token`` is the token *value*; see ``load_token`` for the lookup.
             client = GaiaDDS(token or load_token(), release=release)
 
+    # ------------------------------------------------------------------
+    # What do we already have?  The output file and the block caches are one
+    # store: between them they hold every spectrum ever downloaded for this
+    # sample, whatever blocking was used at the time.
+    # ------------------------------------------------------------------
+    existing = None if force else _read_piece(out)
+    cache_dir = out.parent / f"{out.stem}_blocks"
+    known = set() if existing is None else set(np.asarray(existing["source_id"]).tolist())
+    # With the archive the request is in DR3 ids, so the gap must be measured in
+    # that space; the numeric id is often the same in both releases, but not
+    # always, and confusing the two is exactly the bug this guards against.
+    known_dr3 = (
+        set(stored_source_ids(out, column="dr3_source_id").tolist()) if map_ids else set()
+    )
+    log.info("%d spectra already in %s", len(known), out.name)
+
+    wanted = set(int(i) for i in ids) - (known_dr3 if map_ids else known)
+    log.info("%d of the requested sources are not on disk yet", len(wanted))
+
     mapping: Optional[Dict[str, np.ndarray]] = None
     if map_ids:
-        # The DR3 -> DR4 translation is a long series of TAP queries (one per 200
-        # ids), so cache it next to the output: a restarted download then goes
-        # straight to the spectra.
+        # The DR3 -> DR4 translation is a long series of TAP queries, so it is
+        # cached next to the output and reused whenever it covers what we need.
         map_path = out.parent / f"{out.stem}_map.npz"
-        fingerprint = hashlib.sha1(
-            ",".join(str(int(i)) for i in ids).encode()
-        ).hexdigest()[:12]
+        stored: Dict[str, np.ndarray] = {}
         if map_path.exists() and not force:
-            with np.load(map_path) as cached:
-                if str(cached["fingerprint"]) == fingerprint:
-                    mapping = {k: cached[k] for k in cached.files if k != "fingerprint"}
-                    log.info("reused the DR3 -> DR4 mapping from %s", map_path)
-        if mapping is None:
-            mapping = client.map_ids(ids)
+            with np.load(map_path) as cached_map:
+                stored = {k: cached_map[k] for k in cached_map.files if k != "fingerprint"}
+        covered = bool(stored) and np.isin(
+            np.asarray(sorted(wanted)), np.asarray(stored["dr3_source_id"])
+        ).all()
+        if covered:
+            mapping = stored
+            log.info("reused the DR3 -> DR4 mapping from %s", map_path)
+        else:
+            fresh = client.map_ids(np.asarray(sorted(wanted), dtype=np.int64))
+            if stored:
+                # Keep the union, so the cache only ever grows.
+                known_dr3 = set(np.asarray(stored["dr3_source_id"]).tolist())
+                keep = ~np.isin(np.asarray(fresh["dr3_source_id"]), list(known_dr3))
+                fresh = {
+                    key: np.concatenate([np.asarray(stored[key]), np.asarray(fresh[key])[keep]])
+                    for key in ("dr3_source_id", "source_id", "angular_distance", "probable_match")
+                }
+            mapping = fresh
             map_path.parent.mkdir(parents=True, exist_ok=True)
+            fingerprint = hashlib.sha1(
+                ",".join(str(int(i)) for i in ids).encode()
+            ).hexdigest()[:12]
             np.savez(map_path, fingerprint=np.array(fingerprint), **mapping)
         if not len(mapping["source_id"]):
             raise RuntimeError("no DR4 counterparts were found for these DR3 ids")
         ids = np.asarray(sorted({int(i) for i in mapping["source_id"]}), dtype=np.int64)
-        log.info("%d DR3 ids -> %d DR4 ids", len(mapping["dr3_source_id"]), len(ids))
+        wanted = set(int(i) for i in ids) - known
+        log.info("%d DR3 ids -> %d DR4 ids, %d still to fetch",
+                 len(mapping["dr3_source_id"]), len(ids), len(wanted))
 
     if cancel_pending and hasattr(client, "cancel_pending"):
         aborted = client.cancel_pending()
         log.info("aborted %d unfinished job(s)", len(aborted))
 
-    blocks = _chunks(ids, max_rows)
-    # Each block is cached next to the combined file, so a long run that loses
-    # the archive half way through can be resumed without repeating the blocks
-    # that already succeeded.
-    cache_dir = out.parent / f"{out.stem}_blocks"
+    # Blocks from earlier runs count as data too.
     pieces: List[Dict[str, np.ndarray]] = []
+    if existing is not None:
+        pieces.append(existing)
+    if wanted and not force:
+        reused = cached_pieces(cache_dir, sorted(wanted))
+        if reused:
+            recovered = set(
+                np.concatenate([np.asarray(p["source_id"]) for p in reused]).tolist()
+            ) & wanted
+            log.info("recovered %d spectra from cached blocks", len(recovered))
+            pieces.extend(reused)
+            wanted -= recovered
+
+    # ------------------------------------------------------------------
+    # Fetch what is genuinely missing.
+    # ------------------------------------------------------------------
+    to_fetch = np.asarray(sorted(wanted), dtype=np.int64)
+    blocks = _chunks(to_fetch, max_rows) if len(to_fetch) else []
     for i, block in enumerate(blocks):
         digest = hashlib.sha1(",".join(str(int(s)) for s in block).encode()).hexdigest()[:8]
         cached = cache_dir / f"block_{i:04d}_{digest}.h5"
         if cached.exists() and not force:
-            piece = ssm_io.read_h5(cached)
-            piece.pop("__attrs__", None)
-            log.info("%s block %d/%d reused from %s", release, i + 1, len(blocks), cached)
-            pieces.append(piece)
-            continue
+            piece = _read_piece(cached)
+            if piece is not None:
+                log.info("%s block %d/%d reused from %s", release, i + 1, len(blocks), cached)
+                pieces.append(piece)
+                continue
 
-        log.info("%s block %d/%d (%d sources)", release, i + 1, len(blocks), len(block))
+        log.info(
+            "%s block %d/%d (%d sources)", release, i + 1, len(blocks), len(block)
+        )
         try:
             table, tap_job_id = client.fetch_block(block)
         except Exception as exc:  # noqa: BLE001 - keep the other blocks
@@ -933,6 +1060,9 @@ def download_xp(
                 piece,
                 attrs={"release": release, "source": source, "job": str(tap_job_id)},
             )
+            # A tiny sidecar makes the next run's inventory a directory scan
+            # instead of reading many megabytes of coefficients.
+            np.save(cached.with_name(cached.stem + ".ids.npy"), piece["source_id"])
         pieces.append(piece)
 
     if not pieces:
@@ -954,7 +1084,11 @@ def download_xp(
             "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         },
     )
-    log.info("wrote %s (%d sources)", out, len(data["source_id"]))
+    fetched = len(data["source_id"]) - len(known)
+    log.info(
+        "wrote %s: %d sources (%d new, %d were already there)",
+        out, len(data["source_id"]), fetched, len(known),
+    )
     return out
 
 

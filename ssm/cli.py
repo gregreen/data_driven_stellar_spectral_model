@@ -144,24 +144,45 @@ def cmd_download_xp(args):
     out = Path(args.out) if args.out else (
         RAW_DIR / "gaia_xp" / (f"xp_sample_{len(ids)}.h5" if args.sample else f"{args.release}.h5")
     )
+    if args.out is None and getattr(args, "ids_file", None):
+        # Keep each id list in its own file, so a request cannot silently merge
+        # into an unrelated one.
+        stem = Path(args.ids_file).stem
+        name = stem if stem.startswith("xp") else f"xp_{stem}"
+        out = RAW_DIR / "gaia_xp" / f"{name}.h5"
     if args.shards > 1 and args.out is None:
         out = out.with_name(f"{out.stem}_shard{args.shard}{out.suffix}")
 
     if args.dry_run:
+        from .gaia_xp import stored_source_ids
+
+        column = "dr3_source_id" if (args.source == SOURCE_ARCHIVE and args.ids_are == "dr3") else "source_id"
+        already = set(stored_source_ids(out, column=column).tolist())
+        on_disk = len(already.intersection(int(i) for i in ids))
         print(f"source       : {args.source}")
         print(f"stars        : {len(ids)}")
-        print(f"blocks       : {-(-len(ids) // args.block_size)} x {args.block_size}")
+        print(f"on disk      : {on_disk} (in {out.name})")
+        print(f"to fetch     : {len(ids) - on_disk}")
+        print(f"blocks       : {-(-(len(ids) - on_disk) // args.block_size)} x {args.block_size}")
         print(f"output       : {out}")
-        if args.source == SOURCE_ARCHIVE:
-            print("steps        : gaiadr4.dr3_neighbourhood (DR3 -> DR4),")
+        if args.source == SOURCE_ARCHIVE and args.ids_are == "dr3":
+            print("steps        : gaiadr4.dr3_neighbourhood (DR3 -> DR4, gaps only),")
             print("               then MEAN_SPECTRUM_XP via DataLink")
+        elif args.source == SOURCE_ARCHIVE:
+            print("steps        : MEAN_SPECTRUM_XP via DataLink (ids already DR4)")
         else:
             print("steps        : TAP job for the source ids, then the AIP delivery job")
         return
 
     kwargs = {}
     if args.source == SOURCE_ARCHIVE:
-        kwargs = dict(source=SOURCE_ARCHIVE, map_ids=True, credentials=args.credentials)
+        kwargs = dict(
+            source=SOURCE_ARCHIVE,
+            # Only translate when the ids really are DR3 ids; a list taken from an
+            # existing XP file is already in the DR4 space.
+            map_ids=args.ids_are == "dr3",
+            credentials=args.credentials,
+        )
     else:
         kwargs = dict(source=SOURCE_AIP, token=load_token(args.token))
 
@@ -455,6 +476,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="draw this many stars at random from the harmonized catalog",
     )
     sp.add_argument("--seed", type=int, default=0, help="seed for --sample")
+    sp.add_argument(
+        "--ids-are",
+        choices=["dr3", "dr4"],
+        default="dr3",
+        help="id space of --ids-file: DR3 (translated to DR4) or already DR4",
+    )
     sp.add_argument("--shard", type=int, default=0, help="this shard's index")
     sp.add_argument("--shards", type=int, default=1, help="split the sample into this many shards")
     sp.add_argument("--out", type=str, default=None, help="output HDF5 path")
@@ -483,7 +510,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="abort this account's unfinished TAP jobs first (they hold one of "
         "the archive's ten connections each)",
     )
-    sp.add_argument("--force", action="store_true")
+    sp.add_argument(
+        "--force",
+        action="store_true",
+        help="re-download everything, ignoring what is already on disk",
+    )
     sp.set_defaults(func=cmd_download_xp)
 
     sp = sub.add_parser("merge-xp", help="merge parallel download-xp shards")

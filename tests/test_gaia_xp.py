@@ -324,3 +324,105 @@ def test_a_submission_reply_yields_the_job_id():
     assert gaia_xp._job_id_from_response(Reply(xml)) == "2f0b2a54-0be4-4ec9-9fb6-1b40a0d4ac4f"
     redirect = Reply(headers={"Location": "https://gaia.aip.de/tap/async/abc-123"})
     assert gaia_xp._job_id_from_response(redirect) == "abc-123"
+
+
+# ---------------------------------------------------------------------------
+# Incremental downloads: ask only for what is not on disk
+# ---------------------------------------------------------------------------
+def _table_for(ids, n_coeff: int = 5) -> Table:
+    """A delivery table holding exactly ``ids``."""
+    ids = list(ids)
+    n = len(ids)
+    table = Table()
+    table["source_id"] = np.asarray(ids, dtype=np.int64)
+    rng = np.random.default_rng(len(ids))
+    for kind in ("bp", "rp"):
+        table[f"{kind}_coefficients"] = rng.normal(size=(n, n_coeff)).astype("f4")
+        table[f"{kind}_coefficient_errors"] = np.full((n, n_coeff), 0.01, "f4")
+        table[f"{kind}_coefficient_correlations"] = np.tile(
+            np.eye(n_coeff).ravel(), (n, 1)
+        ).astype("f4")
+        table[f"{kind}_n_relevant_bases"] = np.full(n, n_coeff, dtype=np.int64)
+    table["spec_proc_flag"] = np.full(n, 2, dtype=np.int64)
+    return table
+
+
+class _IdClient:
+    """Fake service that serves whatever ids it is asked for."""
+
+    table_name = "fake"
+    release = "gaiadr4"
+
+    def __init__(self, withhold=()):
+        self.calls = []
+        self.withhold = set(withhold)
+
+    def fetch_block(self, ids):
+        self.calls.append(list(ids))
+        return _table_for([i for i in ids if i not in self.withhold]), "job"
+
+
+def test_a_second_run_requests_nothing(tmp_path):
+    client = _IdClient()
+    out = tmp_path / "xp.h5"
+    gaia_xp.download_xp([1, 2, 3, 4], out=out, client=client, keep_raw=False)
+    assert client.calls == [[1, 2, 3, 4]]
+
+    gaia_xp.download_xp([1, 2, 3, 4], out=out, client=client, keep_raw=False)
+    assert client.calls == [[1, 2, 3, 4]]          # unchanged: nothing was missing
+    assert gaia_xp.stored_source_ids(out).tolist() == [1, 2, 3, 4]
+
+
+def test_a_growing_sample_only_fetches_the_delta(tmp_path):
+    client = _IdClient()
+    out = tmp_path / "xp.h5"
+    gaia_xp.download_xp([1, 2], out=out, client=client, keep_raw=False)
+    gaia_xp.download_xp([1, 2, 3, 4], out=out, client=client, keep_raw=False, max_rows=2)
+    assert client.calls == [[1, 2], [3, 4]]
+    assert gaia_xp.stored_source_ids(out).tolist() == [1, 2, 3, 4]
+
+
+def test_a_lost_block_is_filled_in_by_the_next_run(tmp_path):
+    """The overnight failure: one block is skipped, so a rerun must notice."""
+    out = tmp_path / "xp.h5"
+    lossy = _IdClient(withhold={3})
+    gaia_xp.download_xp([1, 2, 3, 4], out=out, client=lossy, keep_raw=False)
+    assert gaia_xp.stored_source_ids(out).tolist() == [1, 2, 4]
+
+    healthy = _IdClient()
+    gaia_xp.download_xp([1, 2, 3, 4], out=out, client=healthy, keep_raw=False)
+    assert healthy.calls == [[3]]
+    assert gaia_xp.stored_source_ids(out).tolist() == [1, 2, 3, 4]
+
+
+def test_cached_blocks_supply_stars_the_output_file_lacks(tmp_path):
+    """A previous differently-blocked run left spectra behind: reuse them."""
+    from ssm import io as ssm_io
+
+    out = tmp_path / "xp.h5"
+    cache = tmp_path / "xp_blocks"
+    cache.mkdir()
+    piece = gaia_xp.table_to_arrays(_table_for([3, 4]))
+    ssm_io.write_h5(cache / "block_0000_deadbeef.h5", piece)
+    np.save(cache / "block_0000_deadbeef.ids.npy", piece["source_id"])
+
+    client = _IdClient()
+    gaia_xp.download_xp([1, 2, 3, 4], out=out, client=client, keep_raw=False)
+    assert client.calls == [[1, 2]]                # 3 and 4 came from the cache
+    assert gaia_xp.stored_source_ids(out).tolist() == [1, 2, 3, 4]
+
+
+def test_force_ignores_what_is_already_there(tmp_path):
+    client = _IdClient()
+    out = tmp_path / "xp.h5"
+    gaia_xp.download_xp([1, 2], out=out, client=client, keep_raw=False)
+    gaia_xp.download_xp([1, 2], out=out, client=client, keep_raw=False, force=True)
+    assert client.calls == [[1, 2], [1, 2]]
+
+
+def test_an_already_complete_sample_makes_no_request(tmp_path):
+    client = _IdClient()
+    out = tmp_path / "xp.h5"
+    gaia_xp.download_xp([7], out=out, client=client, keep_raw=False)
+    gaia_xp.download_xp([7], out=out, client=client, keep_raw=False)
+    assert len(client.calls) == 1
