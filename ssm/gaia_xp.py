@@ -242,6 +242,10 @@ class GaiaDDS:
     table_name: str = DELIVERY_TABLE
     #: ADQL table queried for the source ids (must expose ``source_id``).
     source_table: str = "{release}.gaia_source"
+    #: Name the uploaded id table is given in the query (``TAP_UPLOAD.<name>``).
+    upload_table: str = "ids"
+    #: Name of the multipart field that carries the uploaded VOTable.
+    upload_field: str = "upload_ids"
     tap_url: str = TAP_URL
     uws_url: str = UWS_URL
     #: The archive answers 429/502/504 routinely around a data release.  These
@@ -265,6 +269,10 @@ class GaiaDDS:
     hanging_minutes: float = 90.0
     #: Seconds between backlog sweeps inside :meth:`submit_query`.
     drain_interval: float = 120.0
+    #: Finished jobs older than this are deleted from the server.  The account
+    #: may hold only 20 GB of results, and every job that lingers keeps its
+    #: delivery there, so freeing them is part of pulling data efficiently.
+    keep_minutes: float = 30.0
     session: object = None
     _last_drain: float = 0.0
 
@@ -384,6 +392,10 @@ class GaiaDDS:
         Only jobs that have waited ``stale_minutes`` are touched, so the batch
         another worker submitted seconds ago is never a candidate, and one that
         is already executing gets the more generous ``hanging_minutes``.
+
+        Finished jobs older than ``keep_minutes`` are deleted as well: the
+        account may hold only 20 GB of results, and a delivery that has already
+        been read is pure ballast.
         """
         aborted: List[str] = []
         try:
@@ -392,10 +404,19 @@ class GaiaDDS:
             log.warning("could not list the jobs to clear the backlog: %s", exc)
             return aborted
         for job in jobs:
-            if job["phase"] in _TERMINAL_PHASES:
-                continue
             age = _job_age_minutes(job.get("creation", ""))
             if age is None:
+                continue
+            if job["phase"] in _TERMINAL_PHASES:
+                # Only jobs that actually produced a result hold result space.
+                # ABORTED jobs are deliberately kept: they are the record of what
+                # went wrong, and are archived rather than swept away.
+                if (
+                    job["phase"] in ("COMPLETED", "ERROR")
+                    and age >= self.keep_minutes
+                    and self.destroy_job(job["id"])
+                ):
+                    aborted.append(job["id"])
                 continue
             limit = (
                 self.hanging_minutes
@@ -410,8 +431,23 @@ class GaiaDDS:
                     "aborted a %s job that had waited %.0f min", job["phase"], age
                 )
         if aborted:
-            log.info("cleared %d stale job(s) from the backlog", len(aborted))
+            log.info("freed %d job(s) from the backlog", len(aborted))
         return aborted
+
+    def destroy_job(self, job_id: str) -> bool:
+        """Delete a job from the server; returns whether it is gone.
+
+        Aborting a job leaves it in the list forever, and a finished delivery
+        keeps occupying the account's result space until it is removed.
+        """
+        try:
+            response = self.session.delete(
+                f"{self.tap_url}/async/{job_id}", timeout=self.poll_timeout
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort, never fatal
+            log.warning("could not delete job %s: %s", job_id, exc)
+            return False
+        return response.status_code < 400 or response.status_code == 404
 
     def _maybe_drain(self) -> None:
         """Run :meth:`drain_stale_jobs`, but not on every single submission."""
@@ -422,7 +458,12 @@ class GaiaDDS:
         self.drain_stale_jobs()
 
     def find_job(self, query: str, phases: Sequence[str] = ("COMPLETED",)) -> Optional[str]:
-        """Id of our most recent job whose ADQL text is exactly ``query``."""
+        """Id of our most recent job whose ADQL text is exactly ``query``.
+
+        Only useful for self-contained queries: an upload join reads the same for
+        every batch, so matching on its text says nothing about which stars it
+        covered.
+        """
         wanted = " ".join(query.split())
         for job in reversed(self.jobs()):
             if job["phase"] not in phases:
@@ -437,30 +478,72 @@ class GaiaDDS:
 
     # -- step 1: the TAP job that lists the sources -------------------
     def adql(self, source_ids: Sequence[int]) -> str:
-        ids = ",".join(str(int(i)) for i in source_ids)
-        return f"SELECT source_id FROM {self.source_table} WHERE source_id IN ({ids})"
+        """The query whose result tells the delivery service which stars to ship.
 
-    def submit_query(self, query: str) -> str:
+        The ids are **not** written into the query: uploading them as a table and
+        joining is what the TAP upload mechanism is for, and an ``IN`` list of a
+        thousand ids is a 20 KB string that the server has to parse for every
+        job.  :meth:`upload` puts them in ``TAP_UPLOAD.ids``.
+        """
+        return (
+            f"SELECT g.source_id FROM TAP_UPLOAD.{self.upload_table} AS u "
+            f"JOIN {self.source_table} AS g ON g.source_id = u.source_id"
+        )
+
+    def upload(self, source_ids: Sequence[int]) -> Dict[str, object]:
+        """Multipart fields that hand ``source_ids`` to the service as a table.
+
+        Gaia@AIP advertises ``upload-inline`` but rejects ``data:`` URIs and has
+        no ``/upload`` endpoint; the form it does accept is a multipart POST with
+        ``UPLOAD=<name>,param=<field>`` naming a file part that carries the
+        VOTable.  That was established by probing every documented variant.
+        """
+        from astropy.table import Table
+
+        table = Table({"source_id": np.asarray(source_ids, dtype=np.int64)})
+        buffer = io.BytesIO()
+        table.write(buffer, format="votable")
+        return {
+            "data": {
+                "UPLOAD": f"{self.upload_table},param:{self.upload_field}",
+            },
+            "files": {
+                self.upload_field: (
+                    "ids.vot",
+                    buffer.getvalue(),
+                    "application/x-votable+xml",
+                )
+            },
+        }
+
+    def submit_query(self, query: str, upload: Optional[Dict[str, object]] = None) -> str:
         """Submit ``query`` as a TAP job and return its id (``run`` not called).
 
         A gateway timeout on the POST does not mean the job was not created, so
         after a failed submission the job list is scanned for a matching job
         before the error is reported.
+
+        ``upload`` carries the multipart fields from :meth:`upload`; without it
+        the query is sent as an ordinary form POST.
         """
         self._maybe_drain()
         last: Optional[Exception] = None
         for attempt in range(1, self.attempts + 1):
             try:
+                form = {
+                    "REQUEST": "doQuery",
+                    "LANG": "ADQL",
+                    "FORMAT": "votable",
+                    "QUERY": query,
+                    **(upload or {}).get("data", {}),
+                }
+                files = (upload or {}).get("files")
                 response = self._request(
                     "submitting a TAP job",
                     "POST",
                     self.tap_url + "/async",
-                    data={
-                        "REQUEST": "doQuery",
-                        "LANG": "ADQL",
-                        "FORMAT": "votable",
-                        "QUERY": query,
-                    },
+                    data=form,
+                    **({"files": files} if files else {}),
                     allow_redirects=False,
                 )
                 job_id = _job_id_from_response(response)
@@ -481,17 +564,15 @@ class GaiaDDS:
     def tap_query(self, source_ids: Sequence[int]) -> str:
         """Id of a finished TAP job listing ``source_ids``.
 
-        An identical job that already completed is reused: the query is cheap,
-        but the archive is not, and a previous run that died while polling
-        leaves exactly such a job behind.
+        The ids travel as an uploaded table joined against ``gaia_source``, not
+        as an ``IN`` list in the query text, so the query is short and identical
+        for every batch -- which is why no earlier job may be adopted here: a
+        completed job with this text refers to a *different* batch of stars.
         """
         query = self.adql(source_ids)
-        job_id = self.find_job(query)
-        if job_id is not None:
-            log.info("reusing completed TAP job %s", job_id)
-        else:
-            job_id = self.submit_query(query)
-            log.info("submitted TAP job %s for %d sources", job_id, len(source_ids))
+        upload = self.upload(source_ids)
+        job_id = self.submit_query(query, upload=upload)
+        log.info("submitted TAP job %s for %d uploaded sources", job_id, len(source_ids))
         url = self._tap_job_url(job_id)
         phase = self.job_phase(url)
         if phase not in _TERMINAL_PHASES:

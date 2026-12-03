@@ -63,7 +63,24 @@ def test_adql_selects_the_source_ids_and_the_defaults_are_dr4():
     client = gaia_xp.GaiaDDS(token="t", session=_Session())
     assert client.source_table == "gaiadr4.gaia_source"
     assert client.table_name == "xp_continuous_mean_spectrum"
-    assert "IN (1,2,3)" in client.adql([1, 2, 3])
+    assert "TAP_UPLOAD.ids" in client.adql([1, 2, 3])
+
+
+def test_the_query_never_carries_the_ids_themselves():
+    """A thousand ids in the query text is 20 KB the server must parse per job."""
+    client = gaia_xp.GaiaDDS(token="t", session=_Session())
+    ids = [1021313540470998016 + i for i in range(1000)]
+    query = client.adql(ids)
+
+    assert "IN (" not in query
+    assert str(ids[0]) not in query
+    assert len(query) < 200
+    # ... they travel as a table instead
+    upload = client.upload(ids)
+    assert upload["data"]["UPLOAD"] == "ids,param:{}".format(client.upload_field)
+    name, payload, mime = upload["files"][client.upload_field]
+    assert mime == "application/x-votable+xml"
+    assert str(ids[0]).encode() in payload
 
 
 def test_requests_are_chunked_at_the_service_limit():
@@ -524,6 +541,7 @@ class _JobClient(gaia_xp.GaiaDDS):
         super().__init__(token="t", session=_Session(), **kwargs)
         self._jobs = list(jobs)
         self.aborted = []
+        self.destroyed = []
         self.submitted = []
 
     def jobs(self):
@@ -531,6 +549,10 @@ class _JobClient(gaia_xp.GaiaDDS):
 
     def abort_job(self, job_url):
         self.aborted.append(job_url.rsplit("/", 1)[-1])
+        return True
+
+    def destroy_job(self, job_id):
+        self.destroyed.append(job_id)
         return True
 
     def _request(self, what, method, url, **kwargs):
@@ -606,3 +628,30 @@ def test_job_ages_come_from_the_creation_time():
     assert gaia_xp._job_age_minutes("not-a-date") is None
     age = gaia_xp._job_age_minutes(_minutes_ago(30))
     assert 29.5 < age < 30.5
+
+
+def test_finished_jobs_are_deleted_so_their_results_stop_counting():
+    client = _JobClient(
+        [
+            {"id": "done-old", "phase": "COMPLETED", "creation": _minutes_ago(120)},
+            {"id": "done-new", "phase": "COMPLETED", "creation": _minutes_ago(2)},
+            {"id": "errored-old", "phase": "ERROR", "creation": _minutes_ago(90)},
+        ],
+        keep_minutes=30.0,
+    )
+    freed = client.drain_stale_jobs()
+
+    assert client.destroyed == ["done-old", "errored-old"]
+    assert "done-new" not in client.destroyed
+    assert sorted(freed) == ["done-old", "errored-old"]
+
+
+def test_a_job_that_cannot_be_deleted_is_not_reported_as_freed():
+    class _Stubborn(_JobClient):
+        def destroy_job(self, job_id):
+            return False
+
+    client = _Stubborn(
+        [{"id": "done", "phase": "COMPLETED", "creation": _minutes_ago(120)}]
+    )
+    assert client.drain_stale_jobs() == []
