@@ -29,6 +29,7 @@ import shutil
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 
@@ -36,6 +37,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CACHE_DIR = ROOT / "data" / "raw" / "gaia_xp" / "harvest_blocks"
 ORDER_PATH = ROOT / "data" / "raw" / "gaia_xp" / "harmonized_order.npy"
 PROGRESS_PATH = ROOT / "data" / "raw" / "gaia_xp" / "harvest_progress.json"
+#: DR3 -> DR4 id map.  The harmonized catalog is DR3, the XP products are DR4,
+#: and the ids are **not** stable between releases: asking AIP for a DR3 id
+#: matches a DR4 row only for the small fraction of stars whose id happened to
+#: survive (measured: 17 of 400), which is why a harvest without this map found
+#: about 1% of what it asked for.
+MAP_PATH = ROOT / "data" / "raw" / "gaia_xp" / "dr3_to_dr4.npz"
 
 
 def stored_ids(cache_dir: Path) -> set:
@@ -55,8 +62,51 @@ def free_gb(path: Path) -> float:
     return shutil.disk_usage(path).free / 1e9
 
 
+def load_map(path: Path = MAP_PATH) -> dict:
+    """DR3 id -> DR4 id, with ``-1`` for stars that have no DR4 counterpart.
+
+    A ``-1`` is a real answer and is kept: it records that the star was looked
+    at, so it is never mapped twice and the frontier advances past it.
+    """
+    if not path.exists():
+        return {}
+    with np.load(path) as stored:
+        return dict(
+            zip(stored["dr3_source_id"].tolist(), stored["source_id"].tolist())
+        )
+
+
+def save_map(mapping: dict, path: Path = MAP_PATH) -> None:
+    keys = np.fromiter(mapping.keys(), dtype=np.int64, count=len(mapping))
+    values = np.fromiter(mapping.values(), dtype=np.int64, count=len(mapping))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, dr3_source_id=keys, source_id=values)
+
+
+def map_batch(batch, mapping: dict, map_block: int = 200) -> int:
+    """Resolve **DR3 -> DR4** for these catalog ids, extending ``mapping``.
+
+    Only probable matches are kept; a DR4 row that merely happens to be nearby
+    belongs to a different star, and requesting it would quietly store somebody
+    else's spectrum under our id.
+    """
+    from ssm.gaia_xp import GaiaArchive
+
+    archive = GaiaArchive()
+    found = archive.map_ids(list(batch))
+    for dr3, dr4, probable in zip(
+        found["dr3_source_id"].tolist(),
+        found["source_id"].tolist(),
+        found["probable_match"].tolist(),
+    ):
+        mapping[int(dr3)] = int(dr4) if probable else -1
+    for star in batch:
+        mapping.setdefault(int(star), -1)
+    return sum(1 for star in batch if mapping[int(star)] > 0)
+
+
 def write_progress(done: int, total: int, baseline: int, started: float,
-                   batch_size: int, gained: int) -> None:
+                   batch_size: int, gained: int, resolved: Optional[int] = None) -> None:
     """Record where the harvest stands, so a watcher never has to guess.
 
     Called both when a batch finishes and, through ``prefetch_parallel``'s
@@ -78,6 +128,7 @@ def write_progress(done: int, total: int, baseline: int, started: float,
                 "rate_per_hour": (done - baseline) / (elapsed / 3600.0) if elapsed else 0.0,
                 "last_batch": batch_size,
                 "last_batch_gained": gained,
+                "resolved": resolved,
                 "free_gb": free_gb(ROOT),
             },
             indent=2,
@@ -125,10 +176,13 @@ def main() -> int:
             break
 
         have = stored_ids(CACHE_DIR)
-        missing_mask = ~np.isin(order, list(have)) if have else np.ones(total, dtype=bool)
-        # Preserving the order of ``order`` is what keeps the downloaded prefix an
-        # unbiased random subset.
-        pending = order[missing_mask]
+        # The frontier is the *mapping*, not the block store: blocks hold DR4 ids
+        # while the catalog holds DR3 ones, so intersecting them would keep every
+        # star "missing" and ask for it again for ever.
+        mapping = load_map()
+        pending = np.asarray(
+            [int(i) for i in order if int(i) not in mapping], dtype=np.int64
+        )
         if not len(pending):
             print(f"{time.strftime('%H:%M:%S')} complete: all {total} stars are on disk", flush=True)
             break
@@ -136,18 +190,46 @@ def main() -> int:
         batch = pending[: args.batch]
         before = len(have)
 
+        try:
+            mapped = map_batch(batch, mapping)
+            save_map(mapping)
+        except Exception as exc:  # noqa: BLE001 - mapping must not end the harvest
+            print(f"{time.strftime('%H:%M:%S')} mapping failed: {type(exc).__name__}: {exc}", flush=True)
+            time.sleep(min(600.0, args.pause * 2))
+            continue
+
+        targets = [
+            int(mapping[int(i)])
+            for i in batch
+            if mapping[int(i)] > 0 and int(mapping[int(i)]) not in have
+        ]
+        print(
+            f"{time.strftime('%H:%M:%S')} mapped {mapped}/{len(batch)} of this batch "
+            f"({len(mapping)}/{total} resolved so far)",
+            flush=True,
+        )
+        if not targets:
+            continue
+
         def report(cached: int) -> None:
             """Mid-batch progress: how many of this batch have landed so far."""
             write_progress(
-                before + cached, total, baseline, started, len(batch), cached
+                before + cached,
+                total,
+                baseline,
+                started,
+                len(batch),
+                cached,
+                resolved=len(load_map()),
             )
 
         try:
             prefetch_parallel(
-                batch,
+                targets,
                 plan=args.plan,
                 cache_dir=CACHE_DIR,
                 idle_timeout=90.0,
+                map_path=MAP_PATH,
                 client_kwargs={"attempts": args.attempts, "wait": args.retry_wait},
                 progress=report,
             )
@@ -167,7 +249,8 @@ def main() -> int:
         done = len(have)
         elapsed = time.time() - started
 
-        write_progress(done, total, baseline, started, len(batch), gained)
+        write_progress(done, total, baseline, started, len(batch), gained,
+                       resolved=len(load_map()))
         rate = (done - baseline) / (elapsed / 3600.0) if elapsed else 0.0
         eta = (total - done) / rate if rate > 0 else float("inf")
         print(
