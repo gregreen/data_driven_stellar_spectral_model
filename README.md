@@ -513,18 +513,13 @@ parameters $u=(\theta,\ln r,\ln E,\xi)$ are solved with Gauss-Newton.  Both are
 interlaced inside every batch:
 
 1. **Per-star solve.**  With the global parameters fixed,
-   $$
-   A = J^\top J + \lambda\,\mathrm{diag}(\overline{\mathrm{diag}\,J^\top J}),
-   \qquad
-   b = J^\top r,
-   \qquad
-   \delta = A^{-1}b,
-   $$
-   and $u \leftarrow u + \tau\,\mathrm{clip}(\delta, \pm\Delta)$.
+   $A = J^\top J + \lambda\,\mathrm{diag}(\overline{\mathrm{diag}\,J^\top J})$,
+   $b = J^\top r$, $\delta = A^{-1}b$, and
+   $u \leftarrow u + \tau\,\mathrm{clip}(\delta, \pm\Delta)$.
    `J = ∂r/∂u` is the Jacobian of the *whitened* residual, so `JᵀJ` is already
    the Fisher matrix.  The ridge is diagonal on purpose: a parameter no survey
    constrains has a flat direction, and the ridge sends the step to zero there.
-2. **Global step.**  One Adam step on
+3. **Global step.**  One Adam step on
    $$
    \mathcal{L} = \Big\langle \tfrac12 \textstyle\sum_i r_i^2 \Big\rangle
    + \mathcal{L}_\mathrm{reg},
