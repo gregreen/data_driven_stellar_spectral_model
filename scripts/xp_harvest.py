@@ -166,6 +166,24 @@ def main() -> int:
     if baseline:
         print(f"{time.strftime('%H:%M:%S')} resuming with {baseline} stars already stored", flush=True)
 
+    # Seed the map from what is already on disk before mapping anything: a stored
+    # id is its own DR4 id, so the finished prefix can be marked resolved without
+    # a single query.  Without this the harvest re-walks those positions at 4000
+    # ids per slow batch instead of starting at the frontier.
+    mapping = load_map()
+    if baseline:
+        stored_mask = np.isin(order, np.fromiter(stored_ids(CACHE_DIR), dtype=np.int64,
+                                                 count=baseline))
+        seeded = 0
+        for star in order[stored_mask]:
+            if int(star) not in mapping:
+                mapping[int(star)] = int(star)
+                seeded += 1
+        if seeded:
+            save_map(mapping)
+            print(f"{time.strftime('%H:%M:%S')} seeded {seeded} stored ids into the map",
+                  flush=True)
+
     deadline = time.time() + 3600.0 * args.hours
     empty_streak = 0
     started = time.time()
@@ -176,10 +194,10 @@ def main() -> int:
             break
 
         have = stored_ids(CACHE_DIR)
+        # ``mapping`` carries over between batches; it is the frontier.
         # The frontier is the *mapping*, not the block store: blocks hold DR4 ids
         # while the catalog holds DR3 ones, so intersecting them would keep every
         # star "missing" and ask for it again for ever.
-        mapping = load_map()
         pending = np.asarray(
             [int(i) for i in order if int(i) not in mapping], dtype=np.int64
         )
@@ -191,7 +209,17 @@ def main() -> int:
         before = len(have)
 
         try:
-            mapped = map_batch(batch, mapping)
+            # A catalog id that is already on disk needs no lookup: we hold its
+            # spectrum under that very id (that is how it got there).  Seeding the
+            # map this way skips the re-walk over the finished prefix entirely,
+            # which was 91k of the first 95k positions.
+            for star in batch:
+                if int(star) in have:
+                    mapping[int(star)] = int(star)
+            unresolved = np.asarray(
+                [int(i) for i in batch if int(i) not in mapping], dtype=np.int64
+            )
+            mapped = map_batch(unresolved, mapping) if len(unresolved) else 0
             save_map(mapping)
         except Exception as exc:  # noqa: BLE001 - mapping must not end the harvest
             print(f"{time.strftime('%H:%M:%S')} mapping failed: {type(exc).__name__}: {exc}", flush=True)
@@ -204,7 +232,8 @@ def main() -> int:
             if mapping[int(i)] > 0 and int(mapping[int(i)]) not in have
         ]
         print(
-            f"{time.strftime('%H:%M:%S')} mapped {mapped}/{len(batch)} of this batch "
+            f"{time.strftime('%H:%M:%S')} mapped {mapped}/{len(unresolved)} new ids "
+            f"of this batch of {len(batch)} "
             f"({len(mapping)}/{total} resolved so far)",
             flush=True,
         )
