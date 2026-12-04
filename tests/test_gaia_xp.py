@@ -670,3 +670,17 @@ def test_prefetch_reports_progress_while_it_works(tmp_path):
         progress=seen.append,
     )
     assert seen and seen[-1] == 3
+
+
+def test_a_batch_that_returns_far_less_than_it_asked_for_is_flagged():
+    """The check that would have caught a whole night of DR3 ids hitting DR4."""
+    import sys
+    from pathlib import Path as _Path
+
+    sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "scripts"))
+    from xp_harvest import yield_is_suspicious
+
+    assert yield_is_suspicious(5, 1000)     # the night's signature
+    assert yield_is_suspicious(51, 4000)
+    assert not yield_is_suspicious(900, 1000)
+    assert not yield_is_suspicious(0, 50)    # queue remainders are not evidence

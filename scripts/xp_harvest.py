@@ -184,6 +184,8 @@ def main() -> int:
             print(f"{time.strftime('%H:%M:%S')} seeded {seeded} stored ids into the map",
                   flush=True)
 
+    preflight(order, mapping)
+
     deadline = time.time() + 3600.0 * args.hours
     empty_streak = 0
     started = time.time()
@@ -281,6 +283,15 @@ def main() -> int:
         write_progress(done, total, baseline, started, len(batch), gained,
                        resolved=len(load_map()))
         rate = (done - baseline) / (elapsed / 3600.0) if elapsed else 0.0
+        if yield_is_suspicious(gained, len(targets)):
+            print(
+                f"{time.strftime('%H:%M:%S')} WARNING: only {gained} of "
+                f"{len(targets)} requested spectra came back "
+                f"({100.0 * gained / max(1, len(targets)):.0f}%).  If every batch "
+                "looks like this, the ids are not mapped into the release the "
+                "provider serves.",
+                flush=True,
+            )
         eta = (total - done) / rate if rate > 0 else float("inf")
         print(
             f"{time.strftime('%H:%M:%S')} {done}/{total} stored "
@@ -306,3 +317,44 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+#: A batch that returns less than this fraction of what it asked for means the ids
+#: do not exist in the release the provider serves -- the DR3/DR4 trap that cost a
+#: night of harvesting.  Small batches are exempt: they are queue remainders.
+MIN_YIELD = 0.5
+MIN_YIELD_SAMPLE = 100
+
+
+def yield_is_suspicious(gained: int, asked: int) -> bool:
+    """True when far less came back than was asked for."""
+    return asked >= MIN_YIELD_SAMPLE and gained < MIN_YIELD * asked
+
+
+def preflight(order, mapping: dict, sample: int = 200) -> None:
+    """Refuse to run unless catalog ids actually resolve into the XP release.
+
+    The harvest spent a night asking AIP for DR3 ids, which match DR4 rows only
+    for the few percent of stars whose id survived the release.  Nothing failed:
+    batches were submitted, a trickle of spectra arrived, and the store grew.  A
+    single check of the request-to-return ratio would have caught it on the first
+    batch, so it is now checked before any work starts.
+    """
+    trial = [int(i) for i in order[:sample]]
+    if not trial:
+        return
+    scratch = dict(mapping)
+    resolved = map_batch(trial, scratch)
+    if resolved < MIN_YIELD * len(trial):
+        print(
+            f"preflight failed: only {resolved}/{len(trial)} catalog ids resolve to "
+            "DR4.  The harvest would ask for ids that cannot match -- refusing to "
+            "run.  Check the DR3 -> DR4 mapping before restarting.",
+            flush=True,
+        )
+        raise SystemExit(2)
+    print(
+        f"{time.strftime('%H:%M:%S')} preflight ok: {resolved}/{len(trial)} catalog "
+        "ids resolve into the XP release",
+        flush=True,
+    )

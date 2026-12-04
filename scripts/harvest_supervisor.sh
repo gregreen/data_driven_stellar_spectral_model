@@ -34,6 +34,13 @@ while true; do
         --retry-wait 30
 
     status=$?
+    # Exit 2 is the harvest refusing to run (preflight: ids do not resolve into
+    # the release).  Restarting would only repeat the refusal, so stop and shout.
+    if [ "$status" -eq 2 ]; then
+        echo "$(date -u +%H:%M:%S) preflight refused to run; supervisor stopping"
+        break
+    fi
+
     # A clean exit after a "complete" line means there is nothing left to fetch.
     if [ "$status" -eq 0 ] && grep -q "complete: all" "$LOG" 2>/dev/null; then
         echo "$(date -u +%H:%M:%S) catalog exhausted; supervisor stopping"
