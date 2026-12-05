@@ -268,6 +268,7 @@ def cmd_prepare(args):
         max_blocks=args.max_blocks,
         force=args.force,
         make_plots=not args.no_plots,
+        plots_only=args.plots_only,
     )
 
 
@@ -279,6 +280,7 @@ def cmd_prepare_all(args):
         max_blocks=args.max_blocks,
         force=args.force,
         make_plots=not args.no_plots,
+        plots_only=args.plots_only,
     )
 
 
@@ -572,6 +574,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-blocks", type=int, default=None)
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--no-plots", action="store_true", help="skip the overview figure")
+    sp.add_argument(
+        "--plots-only",
+        action="store_true",
+        help="redraw the overview from the prepared table; contacts no archive",
+    )
     sp.set_defaults(func=cmd_prepare)
 
     sp = sub.add_parser("prepare-all", help="every registered survey")
@@ -579,6 +586,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-blocks", type=int, default=None)
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--no-plots", action="store_true", help="skip the overview figures")
+    sp.add_argument(
+        "--plots-only",
+        action="store_true",
+        help="redraw the overviews from the prepared tables; contacts no archive",
+    )
     sp.set_defaults(func=cmd_prepare_all)
 
     sp = sub.add_parser("build-observations", help="joint observation table")

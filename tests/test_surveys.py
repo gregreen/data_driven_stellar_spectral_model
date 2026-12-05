@@ -103,3 +103,39 @@ def test_twomass_snr_cut_is_per_band():
     # Row 2: clean flags everywhere, but Ks has S/N < 3.
     assert masks["J"][2] and masks["H"][2]
     assert not masks["Ks"][2]
+
+
+def test_plots_only_reads_the_prepared_table_and_contacts_no_archive(monkeypatch, tmp_path):
+    """--plots-only must redraw from disk: no TAP client, no block store, no fetch."""
+    from ssm import prepare
+
+    calls = {}
+    monkeypatch.setattr(prepare, "survey_path", lambda key: tmp_path / f"{key}.h5")
+
+    import numpy as np
+    from ssm import io
+
+    io.write_h5(tmp_path / "sdss.h5", {"star_index": np.arange(3), "ra": np.zeros(3)})
+    monkeypatch.setattr(prepare, "_make_overview",
+                        lambda key, spec, table, priors: calls.update(key=key, rows=len(table["ra"])))
+    monkeypatch.setattr(prepare, "TAPClient", lambda *a, **k: calls.setdefault("tap", True))
+
+    class _Priors(dict):
+        pass
+
+    monkeypatch.setattr(prepare, "load_priors", lambda path=None: {"source_id": np.arange(10)})
+    prepare.prepare_survey("sdss", plots_only=True)
+
+    assert calls["key"] == "sdss" and calls["rows"] == 3
+    assert "tap" not in calls, "plots-only must not build a TAP client"
+
+
+def test_plots_only_explains_itself_when_nothing_is_prepared(monkeypatch, tmp_path):
+    import pytest
+
+    from ssm import prepare
+
+    monkeypatch.setattr(prepare, "survey_path", lambda key: tmp_path / f"{key}.h5")
+    monkeypatch.setattr(prepare, "load_priors", lambda path=None: {"source_id": []})
+    with pytest.raises(RuntimeError, match="ssm prepare sdss"):
+        prepare.prepare_survey("sdss", plots_only=True)

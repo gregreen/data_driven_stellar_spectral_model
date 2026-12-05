@@ -170,11 +170,29 @@ def prepare_survey(
     max_blocks: int | None = None,
     force: bool = False,
     make_plots: bool = True,
+    plots_only: bool = False,
     priors_path: Path = PRIORS_PATH,
 ) -> Path:
     spec = registry.survey(key)
     priors = load_priors(priors_path)
     n_star = len(priors["source_id"])
+
+    if plots_only:
+        # Nothing is fetched and no block store is touched: the figure is drawn
+        # from the table this survey already produced.  Useful when the figure is
+        # wanted for a sample whose blocks belong to another run, where a normal
+        # `prepare` would start downloading a different sample's blocks.
+        path = survey_path(key)
+        if not path.exists():
+            raise RuntimeError(
+                f"{path} does not exist; run `ssm prepare {key}` first"
+            )
+        table = io.read_h5(path)
+        table.pop("__attrs__", None)
+        log.info("%s: drawing the overview from %s", key, path)
+        _make_overview(key, spec, table, priors)
+        return path
+
     client = TAPClient(spec.tap_url)
 
     blocks = [
@@ -187,7 +205,12 @@ def prepare_survey(
     # Every block's raw answer is written to its own file as soon as it arrives,
     # so a crash at block 20000 of 21254 costs one block, not the run -- and a
     # restart does not touch the archive again for the blocks already done.
-    store = BlockStore(INTERIM_DIR / "surveys", key)
+    # The blocks are indexed against *this* priors sample, so they cannot be
+    # shared between samples: resuming the 232k-star run from blocks written for
+    # the 10.6M-star one indexes straight past the end of the array.  The sample's
+    # name goes into the path for that reason.
+    sample = Path(priors_path).stem
+    store = BlockStore(INTERIM_DIR / "surveys" / sample, key)
     fetch = _survey_fetch(key)
     already = store.count()
     if already:
@@ -394,6 +417,7 @@ def prepare_all(
     max_blocks: int | None = None,
     force: bool = False,
     make_plots: bool = True,
+    plots_only: bool = False,
 ):
     out = {}
     for spec in registry.SURVEYS:
@@ -404,6 +428,7 @@ def prepare_all(
                 max_blocks=max_blocks,
                 force=force,
                 make_plots=make_plots,
+                plots_only=plots_only,
             )
         except Exception as exc:  # noqa: BLE001 - one bad survey must not stop the rest
             log.error("survey %s failed: %s", spec.key, exc)

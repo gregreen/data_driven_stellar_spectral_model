@@ -315,10 +315,6 @@ def main() -> int:
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
-
 #: A batch that returns less than this fraction of what it asked for means the ids
 #: do not exist in the release the provider serves -- the DR3/DR4 trap that cost a
 #: night of harvesting.  Small batches are exempt: they are queue remainders.
@@ -358,3 +354,7 @@ def preflight(order, mapping: dict, sample: int = 200) -> None:
         "ids resolve into the XP release",
         flush=True,
     )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -38,7 +38,11 @@ PRIORS_PATH = Path(
     os.environ.get("SSM_PRIORS", str(PRIORS_DIR / "priors.h5"))
 ).expanduser()
 #: The joint observation table assembled from every prepared survey.
-OBSERVATIONS_PATH = DATA_DIR / "observations.h5"
+#: ``$SSM_OBSERVATIONS`` keeps a second, differently-sized sample (for example the
+#: 232k stars of the XP harvest) from overwriting the default one.
+OBSERVATIONS_PATH = Path(
+    os.environ.get("SSM_OBSERVATIONS", str(DATA_DIR / "observations.h5"))
+).expanduser()
 #: The filter bank on the model wavelength grid.
 FILTERS_PATH = FILTER_DIR / "filters.h5"
 #: Cache for every TAP query (one FITS file per query hash).
