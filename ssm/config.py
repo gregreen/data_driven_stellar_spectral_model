@@ -256,6 +256,16 @@ class ModelConfig:
     seed: int = 0
     validation_fraction: float = 0.125
 
+    # --- progress reporting -------------------------------------------------
+    #: Validation metrics every this many steps.  The Gauss-Newton refit makes
+    #: a validation call cost about as much as a fraction of a training step,
+    #: so this is a real budget, not a formatting choice.
+    val_every: int = 8
+    #: Write the metrics history and a progress figure every this many steps.
+    #: Defined in steps rather than seconds so a slow run and a fast run produce
+    #: the same sequence of figures.
+    progress_every: int = 100
+
     # --- regularization -----------------------------------------------------
     l2_net: float = 1.0e-5
     l2_ln_r0: float = 1.0e-3

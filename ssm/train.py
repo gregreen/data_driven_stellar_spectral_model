@@ -24,17 +24,18 @@ regularization:
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from pathlib import Path
+from typing import Dict, List
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from tqdm import tqdm
 
-from . import registry
+from . import progress, registry
 from .calibration import calibration_regularization
 from .config import MODELS_DIR, ModelConfig, PLOT_DIR, WavelengthGrid
 from .dataset import load_observations
@@ -60,17 +61,40 @@ OBS_KEYS = (
 # ---------------------------------------------------------------------------
 # Loss
 # ---------------------------------------------------------------------------
+#: Order of the penalty groups in the history, the progress bar and the
+#: figures.  Changing it is cosmetic; the grouping itself is what keeps the
+#: figure readable (eight separate curves would be a scribble).
+PENALTY_GROUPS = ("network", "extinction", "photometry", "parallax", "calibration")
+
+
+def regularization_terms(gp: GlobalParams, cfg: ModelConfig, ln_r0_init) -> Dict[str, jnp.ndarray]:
+    """Penalty terms, one number per category.
+
+    Grouped rather than summed straight away so the history and the progress
+    figure can say *which* prior is doing the work: a fit that stalls is either
+    the network fighting its L2 or the calibration pushing its bounds, and the
+    total alone cannot tell them apart.
+    """
+    return {
+        "network": cfg.l2_net * l2_penalty(gp.net),
+        "extinction": (
+            cfg.l2_ln_r0 * jnp.mean((gp.ln_r0 - ln_r0_init) ** 2)
+            + cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
+            + cfg.l2_dln_r * jnp.mean(gp.dln_r**2)
+        ),
+        "photometry": (
+            0.5 * jnp.mean((gp.zp / cfg.sigma_zp) ** 2)
+            + 0.5 * jnp.mean((gp.shape_a / cfg.sigma_shape) ** 2)
+            + 0.5 * jnp.mean((gp.shape_c / cfg.sigma_shape) ** 2)
+        ),
+        "parallax": 0.5 * (gp.parallax_zp / cfg.sigma_parallax_zp) ** 2,
+        "calibration": calibration_regularization(gp.calib, cfg),
+    }
+
+
 def regularization(gp: GlobalParams, cfg: ModelConfig, ln_r0_init):
-    reg = cfg.l2_net * l2_penalty(gp.net)
-    reg = reg + cfg.l2_ln_r0 * jnp.mean((gp.ln_r0 - ln_r0_init) ** 2)
-    reg = reg + cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
-    reg = reg + cfg.l2_dln_r * jnp.mean(gp.dln_r**2)
-    reg = reg + 0.5 * jnp.mean((gp.zp / cfg.sigma_zp) ** 2)
-    reg = reg + 0.5 * jnp.mean((gp.shape_a / cfg.sigma_shape) ** 2)
-    reg = reg + 0.5 * jnp.mean((gp.shape_c / cfg.sigma_shape) ** 2)
-    reg = reg + 0.5 * (gp.parallax_zp / cfg.sigma_parallax_zp) ** 2
-    reg = reg + calibration_regularization(gp.calib, cfg)
-    return reg
+    terms = regularization_terms(gp, cfg, ln_r0_init)
+    return sum(terms[name] for name in PENALTY_GROUPS)
 
 
 def param_labels(gp: GlobalParams):
@@ -137,28 +161,33 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
         )
         # 0.5 * deviance, so that the Gaussian limit is exactly the old
         # 0.5 * chi^2 and the regularization keeps its relative weight.
-        data = 0.5 * jnp.mean(deviance)
-        return data + regularization(gp, cfg, ln_r0_init)
+        nll = 0.5 * jnp.mean(deviance)
+        terms = regularization_terms(gp, cfg, ln_r0_init)
+        total = nll + sum(terms[name] for name in PENALTY_GROUPS)
+        # ``aux`` carries the breakdown out of the same forward pass: splitting
+        # the loss into the pieces would otherwise cost another evaluation.
+        return total, {"nll": nll, **{f"pen_{k}": v for k, v in terms.items()}}
 
     @jax.jit
     def step(gp, opt_state, u_batch, obs_batch, ln_r0_init):
         u_batch = solve_batch(gp, u_batch, obs_batch, cfg, bandset)
-        loss, grads = jax.value_and_grad(global_loss, argnums=0)(
-            gp, u_batch, obs_batch, ln_r0_init
-        )
+        (loss, metrics), grads = jax.value_and_grad(
+            global_loss, argnums=0, has_aux=True
+        )(gp, u_batch, obs_batch, ln_r0_init)
         updates, opt_state = optimizer.update(grads, opt_state, gp)
         gp = optax.apply_updates(gp, updates)
-        return gp, opt_state, u_batch, loss
+        return gp, opt_state, u_batch, {**metrics, "loss": loss}
 
     @jax.jit
     def refit(gp, u_batch, obs_batch):
         return solve_batch(gp, u_batch, obs_batch, cfg, bandset)
 
     @jax.jit
-    def loss(gp, u_batch, obs_batch, ln_r0_init):
+    def evaluate(gp, u_batch, obs_batch, ln_r0_init):
+        """``(loss, metrics)`` without touching the optimizer state."""
         return global_loss(gp, u_batch, obs_batch, ln_r0_init)
 
-    return step, refit, loss
+    return step, refit, evaluate
 
 
 # ---------------------------------------------------------------------------
@@ -314,7 +343,7 @@ def train(
     def batch_obs(idx):
         return {key: obs_all[key][idx] for key in OBS_KEYS}
 
-    history = []
+    history: List[Dict[str, float]] = []
     log.info(
         "training %d stars (%d validation) on %d bands for %d epochs",
         len(train_idx),
@@ -323,41 +352,80 @@ def train(
         cfg.n_epochs,
     )
 
+    val_every = max(1, cfg.val_every)
+    progress_every = max(1, cfg.progress_every)
+    vidx = jnp.asarray(val_idx) if len(val_idx) else None
+    vobs = batch_obs(vidx) if vidx is not None else None
+
+    bar = tqdm(
+        total=n_steps,
+        disable=not verbose,
+        desc=run_name,
+        unit="step",
+        dynamic_ncols=True,
+    )
+    step_count = 0
     for epoch in range(cfg.n_epochs):
-        t0 = time.time()
         perm = rng.permutation(train_idx)
-        running = 0.0
         for b in range(n_batch):
-            idx = jnp.asarray(perm[b * cfg.batch_size : (b + 1) * cfg.batch_size])
-            gp, opt_state, u_batch, value = step(gp, opt_state, u_all[idx], batch_obs(idx), ln_r0_init)
-            u_all = u_all.at[idx].set(u_batch)
-            running += float(value)
-
-        train_loss = running / max(n_batch, 1)
-        val_loss = float("nan")
-        if len(val_idx):
-            vidx = jnp.asarray(val_idx)
-            vobs = batch_obs(vidx)
-            u_val = refit(gp, u_all[vidx], vobs)
-            u_all = u_all.at[vidx].set(u_val)
-            val_loss = float(loss_fn(gp, u_val, vobs, ln_r0_init))
-
-        record = {
-            "epoch": epoch,
-            "train_loss": train_loss,
-            "val_loss": val_loss,
-            "seconds": round(time.time() - t0, 2),
-            "learning_rate": float(cfg.learning_rate),
-        }
-        history.append(record)
-        if verbose:
-            log.info(
-                "epoch %3d  train %.4f  val %.4f  (%.1fs)",
-                epoch,
-                train_loss,
-                val_loss,
-                record["seconds"],
+            idx = jnp.asarray(
+                perm[b * cfg.batch_size : (b + 1) * cfg.batch_size]
             )
+            t0 = time.time()
+            gp, opt_state, u_batch, metrics = step(
+                gp, opt_state, u_all[idx], batch_obs(idx), ln_r0_init
+            )
+            u_all = u_all.at[idx].set(u_batch)
+            step_count += 1
+
+            # Validation starts from the per-star values the previous call left
+            # behind, so one Gauss-Newton sweep per call is enough to keep them
+            # profiled.  A cold start would report the metric of a solution the
+            # fit never claimed, which reads as a permanent validation gap.
+            val = None
+            if vidx is not None and step_count % val_every == 0:
+                u_val = refit(gp, u_all[vidx], vobs)
+                u_all = u_all.at[vidx].set(u_val)
+                vloss, vmetrics = evaluate(gp, u_val, vobs, ln_r0_init)
+                val = {
+                    "nll": float(vmetrics["nll"]),
+                    "pen_total": float(
+                        sum(vmetrics[f"pen_{g}"] for g in PENALTY_GROUPS)
+                    ),
+                    "loss": float(vloss),
+                }
+
+            row = progress.record(
+                step_count,
+                epoch,
+                {k: float(v) for k, v in metrics.items()},
+                PENALTY_GROUPS,
+                val=val,
+                seconds=time.time() - t0,
+            )
+            history.append(row)
+
+            bar.update(1)
+            bar.set_postfix(
+                loss=f"{row['loss']:.4f}",
+                nll=f"{row['nll']:.4f}",
+                pen=f"{row['pen_total']:.3e}",
+                val="--" if val is None else f"{row['val_loss']:.4f}",
+                refresh=False,
+            )
+
+            if step_count % progress_every == 0:
+                progress.save_history(history, run_dir / "history.json")
+                progress.progress_figure(
+                    history,
+                    gp,
+                    cfg,
+                    bandset,
+                    run_dir / f"progress_{step_count:06d}.png",
+                    penalty_groups=PENALTY_GROUPS,
+                    title=f"{run_name} - step {step_count}/{n_steps}",
+                )
+    bar.close()
 
     cfg.save(run_dir / "config.json")
     save_global(run_dir / "params.npz", gp)
@@ -368,15 +436,16 @@ def train(
         validation=np.isin(np.arange(n_star), val_idx),
         wavelength=grid.lam,
     )
-    with open(run_dir / "history.json", "w") as f:
-        json.dump(history, f, indent=2)
-
-    try:
-        from .plots import plot_training
-
-        plot_training(history, run_dir / "training_curve.png")
-    except Exception as exc:  # noqa: BLE001 - plotting must never fail a run
-        log.warning("could not plot training curve: %s", exc)
+    progress.save_history(history, run_dir / "history.json")
+    progress.progress_figure(
+        history,
+        gp,
+        cfg,
+        bandset,
+        run_dir / "progress.png",
+        penalty_groups=PENALTY_GROUPS,
+        title=f"{run_name} - final ({step_count} steps)",
+    )
 
     log.info("wrote %s", run_dir)
     return run_dir

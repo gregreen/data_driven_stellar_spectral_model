@@ -1,0 +1,272 @@
+"""Training progress: the metrics history and the four-panel progress figure.
+
+Two things live here, both called from the training loop while it runs:
+
+* :func:`record` — append one step's metrics to the history list, turning the
+  jitted scalars into floats and folding the penalty categories into a total;
+* :func:`progress_figure` — the picture that says whether the run is healthy.
+
+The figure is deliberately about *diagnosis*, not decoration:
+
+===============  ==========================================================
+panel            question it answers
+===============  ==========================================================
+top left         is the loss still falling, and are the priors saturating?
+                 (loss linear, total penalty log, second axis)
+top right        the same for the second half of the run so far, both axes
+                 linear, so a fall from 0.62 to 0.58 is visible instead of
+                 hidden under the first epoch's drop.  Training and
+                 validation are overlaid: the gap is the overfitting signal.
+bottom left      do the model spectra look like stars?  Eight temperatures
+                 along the main sequence, solar composition.
+bottom right     does metallicity do the right thing?  Seven [Fe/H] relative
+                 to the solar-abundance spectrum.
+===============  ==========================================================
+
+Both spectra panels share the ``x = a - b / lambda**c`` axis used by the survey
+overview figures, so the blue end — where the flux actually carries the
+temperature and metallicity information — is not crushed into a corner.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
+
+log = logging.getLogger(__name__)
+
+#: Temperatures (K) for the spectrum panel, logarithmic from 3000 to 20000.
+SPECTRUM_TEFF = tuple(np.geomspace(3000.0, 20000.0, 8).round(0))
+
+#: Metallicities for the ratio panel.
+SPECTRUM_FEH = tuple(np.linspace(-2.5, 0.5, 7))
+
+#: Solar-like reference for both panels.
+TEFF_SOLAR = 5772.0
+LOGG_SOLAR = 4.44
+
+#: Main-sequence (Teff, log g) anchor points, interpolated in log10 Teff.
+#: A real isochrone would be better, but the point of the panel is to check the
+#: spectra move sensibly with temperature, and a smooth monotone relation does
+#: that without another data dependency.
+_MS_LOGG = (
+    (3000.0, 4.90),
+    (3500.0, 4.80),
+    (4500.0, 4.60),
+    (5772.0, 4.44),
+    (7000.0, 4.30),
+    (9000.0, 4.10),
+    (12000.0, 3.95),
+    (20000.0, 3.80),
+)
+
+
+def main_sequence_logg(teff):
+    """Interpolate ``log g`` along the main sequence at ``teff`` (K)."""
+    teff = np.asarray(teff, dtype=float)
+    ln_t = np.log10(teff)
+    x = np.log10([t for t, _ in _MS_LOGG])
+    y = np.array([g for _, g in _MS_LOGG])
+    return np.interp(ln_t, x, y)
+
+
+# ---------------------------------------------------------------------------
+# History
+# ---------------------------------------------------------------------------
+def record(
+    step: int,
+    epoch: int,
+    metrics: Dict[str, float],
+    penalty_groups: Sequence[str],
+    *,
+    val: Optional[Dict[str, float]] = None,
+    seconds: Optional[float] = None,
+) -> Dict[str, float]:
+    """One row of the history: the pieces, their total, and the validation."""
+    row = {"step": int(step), "epoch": int(epoch)}
+    row["nll"] = float(metrics["nll"])
+    total = 0.0
+    for name in penalty_groups:
+        value = float(metrics[f"pen_{name}"])
+        row[f"pen_{name}"] = value
+        total += value
+    row["pen_total"] = total
+    row["loss"] = float(metrics["loss"])
+    if val is not None:
+        row["val_nll"] = float(val["nll"])
+        row["val_pen_total"] = float(val["pen_total"])
+        row["val_loss"] = float(val["loss"])
+    if seconds is not None:
+        row["seconds"] = float(seconds)
+    return row
+
+
+def save_history(history: List[Dict[str, float]], path: Path) -> None:
+    """Write the metrics history as JSON, atomically enough for a crash."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(history, f, indent=2)
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------------------
+# The figure
+# ---------------------------------------------------------------------------
+def _plt():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
+
+
+def _series(history, key):
+    return np.array([row.get(key, np.nan) for row in history], dtype=float)
+
+
+def _panel_loss(ax, history, penalty_groups, *, linear_penalty: bool, x_min=None):
+    """Loss on the left axis, penalties on the right."""
+    steps = _series(history, "step")
+    loss = _series(history, "loss")
+    keep = np.isfinite(loss)
+    if x_min is not None:
+        keep &= steps >= x_min
+
+    ax.plot(steps[keep], loss[keep], color="tab:blue", lw=1.2, label="loss")
+    val = _series(history, "val_loss")
+    val_keep = keep & np.isfinite(val)
+    if val_keep.any():
+        ax.plot(
+            steps[val_keep], val[val_keep], color="tab:cyan", lw=1.0,
+            ls="--", label="validation",
+        )
+    ax.set_xlabel("step", fontsize=8)
+    ax.set_ylabel("loss (NLL + penalties)", fontsize=8, color="tab:blue")
+    ax.tick_params(labelsize=7)
+
+    other = ax.twinx()
+    for i, name in enumerate(penalty_groups):
+        pen = _series(history, f"pen_{name}")
+        pen = np.where(pen > 0, pen, np.nan)  # a log axis cannot show zero
+        other.plot(steps[keep], pen[keep], lw=0.9, alpha=0.85,
+                   color=f"C{i + 1}", label=name)
+    other.set_yscale("linear" if linear_penalty else "log")
+    other.set_ylabel("penalty", fontsize=8, color="0.35")
+    other.tick_params(labelsize=7)
+    return ax, other
+
+
+def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
+    """Bottom row: the model's own spectra, and what [Fe/H] does to them."""
+    import jax.numpy as jnp
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+
+    from .diagnostics import _wavelength_axis
+    from .model import intrinsic_ln_f
+
+    lam = np.asarray(bandset.lam, dtype=float)
+    lam_um = lam / 1.0e4
+
+    def spectra(teff, logg, feh, alpha=0.0):
+        teff = np.atleast_1d(np.asarray(teff, dtype=float))
+        shape = teff.shape
+        cols = [
+            5.0 * np.log(teff / 5000.0),
+            np.broadcast_to(np.asarray(feh, dtype=float), shape),
+            np.broadcast_to(np.asarray(logg, dtype=float), shape),
+            np.broadcast_to(np.asarray(alpha, dtype=float), shape),
+        ]
+        theta = jnp.asarray(np.stack(cols, axis=-1), dtype=jnp.float32)
+        ln_f = intrinsic_ln_f(gp, theta, cfg, jnp.asarray(lam, dtype=jnp.float32))
+        return np.exp(np.asarray(ln_f, dtype=float))
+
+    # -- temperatures -----------------------------------------------------
+    ax = axes[0]
+    teffs = np.asarray(SPECTRUM_TEFF, dtype=float)
+    flux = spectra(teffs, main_sequence_logg(teffs), np.zeros_like(teffs))
+    norm = Normalize(vmin=teffs.min(), vmax=teffs.max())
+    cmap = _plt().get_cmap("coolwarm_r")
+    for t, f in zip(teffs, flux):
+        ax.plot(lam_um, f, lw=1.0, color=cmap(norm(t)))
+    _wavelength_axis(ax, float(lam_um.min()), float(lam_um.max()))
+    ax.set_ylabel(r"$F_\lambda$ (1 kpc, arbitrary)", fontsize=8)
+    ax.set_title(
+        r"solar [Fe/H], [$\alpha$/Fe], main-sequence $\log g$", fontsize=8
+    )
+    ax.tick_params(labelsize=7)
+    ax.grid(alpha=0.2)
+    fig.colorbar(
+        ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation="horizontal",
+        pad=0.30, fraction=0.05, label=r"$T_\mathrm{eff}$ (K)",
+    ).ax.tick_params(labelsize=7)
+
+    # -- metallicities ----------------------------------------------------
+    ax = axes[1]
+    fehs = np.asarray(SPECTRUM_FEH, dtype=float)
+    flux = spectra(np.full_like(fehs, TEFF_SOLAR), LOGG_SOLAR, fehs)
+    solar = spectra(np.array([TEFF_SOLAR]), LOGG_SOLAR, np.zeros(1))[0]
+    ratio = flux / solar[None, :]
+    norm = Normalize(vmin=fehs.min(), vmax=fehs.max())
+    cmap = _plt().get_cmap("turbo")
+    for z, r in zip(fehs, ratio):
+        ax.plot(lam_um, r, lw=1.0, color=cmap(norm(z)))
+    _wavelength_axis(ax, float(lam_um.min()), float(lam_um.max()))
+    ax.set_ylabel(r"$F_\lambda$ / $F_\lambda(\mathrm{[Fe/H]}=0)$", fontsize=8)
+    ax.set_title("metallicity, solar-like otherwise", fontsize=8)
+    ax.tick_params(labelsize=7)
+    ax.grid(alpha=0.2)
+    fig.colorbar(
+        ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation="horizontal",
+        pad=0.30, fraction=0.05, label="[Fe/H]",
+    ).ax.tick_params(labelsize=7)
+
+
+def progress_figure(
+    history: List[Dict[str, float]],
+    gp,
+    cfg,
+    bandset,
+    path: Path,
+    *,
+    penalty_groups: Sequence[str],
+    title: str = "",
+) -> Optional[Path]:
+    """Draw and save the four-panel progress figure.  Never raises."""
+    try:
+        plt = _plt()
+        fig, axes = plt.subplots(2, 2, figsize=(13, 8))
+
+        ax, other = _panel_loss(axes[0, 0], history, penalty_groups, linear_penalty=False)
+        handles, labels = ax.get_legend_handles_labels()
+        h2, l2 = other.get_legend_handles_labels()
+        ax.legend(handles + h2, labels + l2, fontsize=6, ncol=2, loc="best")
+        ax.set_title("loss and penalties", fontsize=9)
+
+        steps = _series(history, "step")
+        half = float(steps.max()) / 2.0 if len(steps) else 0.0
+        ax, other = _panel_loss(
+            axes[0, 1], history, penalty_groups, linear_penalty=True, x_min=half
+        )
+        ax.set_title(f"second half so far (step >= {half:.0f})", fontsize=9)
+
+        _spectrum_panels(fig, 2, 2, (axes[1, 0], axes[1, 1]), gp, cfg, bandset)
+
+        if title:
+            fig.suptitle(title, fontsize=10)
+        fig.tight_layout()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=130)
+        plt.close(fig)
+        return path
+    except Exception as exc:  # noqa: BLE001 - a figure must never fail a run
+        log.warning("could not draw the progress figure: %s", exc)
+        return None
