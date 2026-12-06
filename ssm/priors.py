@@ -2,12 +2,17 @@
 
 The catalog produced by ``merge_coordinates`` contains one row per Gaia DR3
 source with a 4-parameter estimate and a 4x4 covariance, but no positions.  This
-module samples a number of stars, fetches their positions, parallaxes and
-integrated Gaia photometry from GAVO **in blocks of source ids** (never by sky
-region), and writes ``data/priors/priors.h5``.
+module samples a number of stars, fetches their positions from Gaia **in blocks
+of source ids** (never by sky region), and writes ``data/priors/priors.h5``.
 
 The output is the training set's spine: every survey is cross-matched to these
 rows, and the per-star Gaussian prior on theta comes from ``params_cov``.
+
+Positions are the *only* Gaia quantity fetched here.  Parallaxes and the
+G/BP/RP magnitudes are observables, not priors, and belong to
+:mod:`ssm.surveys.gaia_phot_astrometry`, which queries Gaia DR4 directly.  This
+module used to carry them from DR3, which meant a DR4-based dataset took its
+distances from DR3.
 """
 
 from __future__ import annotations
@@ -27,26 +32,19 @@ from .config import (
     N_PARAMS,
     PRIORS_PATH,
 )
-from .tap import GAVO, GAVO_GAIA_TABLE, TAPClient
+from .surveys.gaia_phot_astrometry import TAP_TABLE as GAIA_TABLE
+from .surveys.gaia_phot_astrometry import TAP_URL as GAIA_TAP
+from .tap import TAPClient
 
 log = logging.getLogger(__name__)
 
+#: Only positions: the Gaia observables (parallax, G/BP/RP) are fetched by
+#: ``ssm/surveys/gaia_phot_astrometry.py``, from DR4.
 GAIA_COLUMNS = (
     "source_id",
     "ra",
     "dec",
-    "parallax",
-    "parallax_error",
-    "phot_g_mean_mag",
-    "phot_bp_mean_mag",
-    "phot_rp_mean_mag",
-    "phot_g_mean_flux_over_error",
-    "phot_bp_mean_flux_over_error",
-    "phot_rp_mean_flux_over_error",
 )
-
-#: 2.5/ln(10): magnitude sigma from a flux signal-to-noise ratio.
-MAG_SNR = 2.5 / np.log(10.0)
 
 
 def _read_harmonized_ids(path: Path = HARMONIZED_CATALOG) -> np.ndarray:
@@ -75,20 +73,35 @@ def _read_harmonized_rows(path: Path, indices: np.ndarray) -> dict:
     }
 
 
-def _gaia_query(ids: np.ndarray) -> str:
-    id_list = ",".join(str(int(i)) for i in ids)
-    cols = ", ".join(GAIA_COLUMNS)
+def _gaia_query() -> str:
+    """Positions/parallax/photometry for an uploaded block of source ids.
+
+    The ids travel as a TAP upload table and are joined server-side, never
+    written into the query text as ``WHERE source_id IN (...)``: an IN list
+    grows with the block size, is parsed by the server on every call, and for a
+    sample of this size would be the dominant cost.
+    """
+    cols = ", ".join(f"g.{c}" for c in GAIA_COLUMNS)
     return (
-        f"SELECT {cols} FROM {GAVO_GAIA_TABLE} "
-        f"WHERE source_id IN ({id_list})"
+        f"SELECT {cols} FROM {GAIA_TABLE} AS g, TAP_UPLOAD.ids AS u "
+        "WHERE g.source_id = u.source_id"
     )
 
 
 def _fetch_gaia(
     ids: np.ndarray, block_size: int, force: bool
 ) -> dict:
-    """Query GAVO for positions/parallaxes/photometry, block by block."""
-    client = TAPClient(GAVO)
+    """Query Gaia for positions, block by block.
+
+    A block that fails is logged and skipped rather than aborting the whole
+    sample; the caller drops ids that did not come back.  Each successful block
+    is cached on disk by :class:`~ssm.tap.TAPClient`, so re-running after a
+    failure only refetches what is missing.
+    """
+    from astropy.table import Table, vstack
+
+    client = TAPClient(GAIA_TAP)
+    adql = _gaia_query()
     chunks = [
         np.asarray(ids[i : i + block_size], dtype=np.int64)
         for i in range(0, len(ids), block_size)
@@ -96,13 +109,37 @@ def _fetch_gaia(
     rows = []
     for i, chunk in enumerate(chunks):
         log.info("Gaia block %d/%d (%d ids)", i + 1, len(chunks), len(chunk))
-        table = client.query(_gaia_query(chunk), force=force)
-        rows.append(table)
-    from astropy.table import vstack
-
+        try:
+            table = client.query(
+                adql,
+                uploads={"ids": Table({"source_id": chunk})},
+                force=force,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad block must not stop 600
+            log.warning("Gaia block %d failed: %s", i + 1, exc)
+            continue
+        if len(table):
+            rows.append(table)
+    if not rows:
+        raise RuntimeError("the Gaia service returned nothing for any block")
     table = vstack(rows) if len(rows) > 1 else rows[0]
+
+    # A TAP service is free to return the uploaded rows in any order, and the
+    # ESA archive does.  Everything downstream assumes the arrays line up with
+    # ``ids``, so realign here by source_id rather than trusting the order.
     out = {name: np.asarray(table[name]) for name in table.colnames}
-    return out
+    returned = np.asarray(out["source_id"], dtype=np.int64)
+    requested = np.asarray(ids, dtype=np.int64)
+    order = np.argsort(returned)
+    sorted_ids = returned[order]
+    pos = np.clip(np.searchsorted(sorted_ids, requested), 0, max(len(sorted_ids) - 1, 0))
+    found = sorted_ids[pos] == requested
+    if not np.all(found):
+        log.warning(
+            "%d of %d requested ids came back from Gaia", int(found.sum()), len(requested)
+        )
+    keep = order[pos[found]]
+    return {name: values[keep] for name, values in out.items()}
 
 
 def _prior_covariance(cov: np.ndarray, measured: np.ndarray) -> np.ndarray:
@@ -248,28 +285,6 @@ def build_priors(
 
     cov = _prior_covariance(rows["cov_x"], rows["measured"])
 
-    # Gaia integrated photometry -> AB magnitudes and errors.
-    g = np.asarray(gaia["phot_g_mean_mag"], dtype=np.float64)
-    bp = np.asarray(gaia["phot_bp_mean_mag"], dtype=np.float64)
-    rp = np.asarray(gaia["phot_rp_mean_mag"], dtype=np.float64)
-    snr_g = np.asarray(gaia["phot_g_mean_flux_over_error"], dtype=np.float64)
-    snr_bp = np.asarray(gaia["phot_bp_mean_flux_over_error"], dtype=np.float64)
-    snr_rp = np.asarray(gaia["phot_rp_mean_flux_over_error"], dtype=np.float64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        e_g = np.where(snr_g > 0, MAG_SNR / snr_g, np.nan)
-        e_bp = np.where(snr_bp > 0, MAG_SNR / snr_bp, np.nan)
-        e_rp = np.where(snr_rp > 0, MAG_SNR / snr_rp, np.nan)
-
-    parallax = np.asarray(gaia["parallax"], dtype=np.float64)
-    parallax_error = np.asarray(gaia["parallax_error"], dtype=np.float64)
-    use_parallax = (
-        np.isfinite(parallax)
-        & np.isfinite(parallax_error)
-        & (parallax > 0.0)
-        & (parallax_error > 0.0)
-        & (parallax / parallax_error > 5.0)
-    )
-
     data = {
         "source_id": sampled_ids,
         "ra": np.asarray(gaia["ra"], dtype=np.float64),
@@ -279,15 +294,6 @@ def build_priors(
         "measured": rows["measured"],
         "params_source": rows["params_source"],
         "n_estimates": rows["n_estimates"],
-        "parallax": parallax,
-        "parallax_error": parallax_error,
-        "use_parallax": use_parallax,
-        "gaia_G": g,
-        "gaia_G_err": e_g,
-        "gaia_BP": bp,
-        "gaia_BP_err": e_bp,
-        "gaia_RP": rp,
-        "gaia_RP_err": e_rp,
     }
     io.write_h5(
         out,
@@ -298,8 +304,8 @@ def build_priors(
             "n_plane_requested": int(n_plane),
             "plane_b_max": float(plane_b_max),
             "seed": int(seed),
-            "gaia_service": GAVO,
-            "gaia_table": GAVO_GAIA_TABLE,
+            "gaia_service": GAIA_TAP,
+            "gaia_table": GAIA_TABLE,
             "harmonized_catalog": str(harmonized),
             "error_floors": ERROR_FLOORS.tolist(),
             "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

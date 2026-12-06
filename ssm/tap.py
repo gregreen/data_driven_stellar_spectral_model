@@ -39,12 +39,14 @@ IRSA = "https://irsa.ipac.caltech.edu/TAP"
 #: The official Pan-STARRS1 DR2 release at MAST.  The catalog name is part of
 #: the URL (``ps1dr2``); MAST routes it to the PS1 schema.
 MAST_PS1 = "https://mast.stsci.edu/vo-tap/api/v0.1/ps1dr2"
-#: The real Gaia archive (currently unavailable while DR4 is released).
+#: The Gaia archive, which serves DR4 (``gaiadr4.*``) and accepts TAP uploads.
 GAIA_ARCHIVE = "https://gea.esac.esa.int/tap-server/tap"
-#: A working mirror of the full Gaia DR3 tables (used only if GAVO fails).
+#: A mirror of the full Gaia DR3 tables (used only if GAVO fails).
 GAIA_MIRROR = "https://gaia.aip.de/tap"
 
 #: GAVO's DR3 "lite" table: source_id, ra, dec, parallax, pm, G/BP/RP mags.
+#: Nothing in the pipeline reads observables from it any more -- Gaia's
+#: astrometry and photometry come from DR4 via ``gaia_phot_astrometry``.
 GAVO_GAIA_TABLE = "gaia.dr3lite"
 GAIA_ARCHIVE_TABLE = "gaiadr3.gaia_source"
 

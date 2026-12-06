@@ -34,15 +34,10 @@ from .config import (
     survey_path,
 )
 from .priors import load_priors
+from .surveys import gaia_phot_astrometry
 from .surveys.base import SPACE_FLUX
 
 log = logging.getLogger(__name__)
-
-GAIA_FIELDS = {
-    "G": ("gaia_G", "gaia_G_err"),
-    "BP": ("gaia_BP", "gaia_BP_err"),
-    "RP": ("gaia_RP", "gaia_RP_err"),
-}
 
 
 def _prior_whitening(cov: np.ndarray) -> np.ndarray:
@@ -104,19 +99,6 @@ def build_observations(
         return int(good.sum())
 
     counts = {}
-    # --- Gaia integrated photometry, straight from the prior table ---------
-    # Gaia reports magnitudes; keep them in magnitude space.
-    for band, (mag_col, err_col) in GAIA_FIELDS.items():
-        if mag_col in priors:
-            counts[f"gaia_{band}"] = fill(
-                "gaia",
-                band,
-                np.arange(n_star),
-                priors[mag_col],
-                priors[err_col],
-                space=1,
-            )
-
     # --- each prepared survey ---------------------------------------------
     for spec in registry.SURVEYS:
         path = survey_path(spec.key)
@@ -142,14 +124,36 @@ def build_observations(
     prior_chol = _prior_whitening(prior_cov)
     prior_mean = np.asarray(priors["x"], dtype=np.float32)
 
+    # --- Gaia parallax, from the prepared Gaia survey ----------------------
+    # Gaia is a survey like any other, so its astrometry arrives the same way
+    # its photometry does.  The mask is the module's: no S/N or positivity cut,
+    # only failed solutions (RUWE > 1.4).
+    use_parallax = np.zeros(n_star, dtype=bool)
+    parallax = np.zeros(n_star, dtype=np.float64)
+    parallax_error = np.ones(n_star, dtype=np.float64)
+    gaia_path = survey_path("gaia")
+    if gaia_path.exists():
+        gaia = io.read_h5(gaia_path)
+        gaia.pop("__attrs__", None)
+        try:
+            plx, plx_err, usable = gaia_phot_astrometry.parallax(gaia)
+        except KeyError as exc:
+            log.warning("gaia table lacks %s; no parallax in the fit", exc)
+        else:
+            si = np.asarray(gaia["star_index"], dtype=np.int64)
+            parallax[si] = plx
+            parallax_error[si] = plx_err
+            use_parallax[si] = (
+                usable & np.isfinite(plx) & np.isfinite(plx_err)
+            )
+    else:
+        log.warning("gaia not prepared; the fit will carry no parallaxes")
+
     # Unused parallaxes must carry finite numbers: a NaN in the branch that
     # jnp.where discards still produces a NaN in the reverse-mode gradient
     # (0 * NaN), which poisons the parallax zero point.
-    use_parallax = np.asarray(priors["use_parallax"], dtype=bool)
-    parallax = np.asarray(priors["parallax"], dtype=np.float32)
-    parallax_error = np.asarray(priors["parallax_error"], dtype=np.float32)
-    parallax = np.where(use_parallax, parallax, 0.0)
-    parallax_error = np.where(use_parallax, parallax_error, 1.0)
+    parallax = np.where(use_parallax, parallax, 0.0).astype(np.float32)
+    parallax_error = np.where(use_parallax, parallax_error, 1.0).astype(np.float32)
 
     data = {
         "star": {

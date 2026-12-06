@@ -22,8 +22,8 @@ from typing import Dict, Mapping, Optional, Sequence
 
 import numpy as np
 
-from . import registry
-from .config import PLOT_DIR
+from . import io, registry
+from .config import PLOT_DIR, survey_path
 from .surveys.base import SPACE_FLUX, SPACE_VEGA, band_space
 
 log = logging.getLogger(__name__)
@@ -133,6 +133,32 @@ def _ab_magnitudes(values: np.ndarray, band) -> np.ndarray:
         good = np.isfinite(values)
         out[good] = values[good]
     return out
+
+
+def _gaia_parallax(n_star: int):
+    """``(parallax, usable)`` per star, from the prepared Gaia survey.
+
+    Gaia is a survey like any other, so the figure takes its parallaxes from
+    the same table the fit does rather than from the priors.  Returns zeros and
+    an all-False mask when Gaia has not been prepared.
+    """
+    parallax = np.zeros(n_star, dtype=float)
+    usable = np.zeros(n_star, dtype=bool)
+    path = survey_path("gaia")
+    if not path.exists():
+        return parallax, usable
+    from .surveys import gaia_phot_astrometry
+
+    table = io.read_h5(path)
+    table.pop("__attrs__", None)
+    try:
+        plx, err, ok = gaia_phot_astrometry.parallax(table)
+    except KeyError:
+        return parallax, usable
+    index = np.asarray(table["star_index"], dtype=np.int64)
+    parallax[index] = plx
+    usable[index] = ok & np.isfinite(plx) & (err > 0)
+    return parallax, usable
 
 
 def _galactic_xy(ra, dec):
@@ -422,8 +448,9 @@ def survey_overview(
 
     # --- color-absolute-magnitude diagram --------------------------------
     if len(bands) >= 2:
-        parallax = np.asarray(priors["parallax"], dtype=float)[star_index]
-        use = np.asarray(priors["use_parallax"], dtype=bool)[star_index]
+        parallax_all, use_all = _gaia_parallax(len(np.asarray(priors["source_id"])))
+        parallax = parallax_all[star_index]
+        use = use_all[star_index]
         good = use & np.isfinite(parallax) & (parallax > 0)
         distance_modulus = 10.0 - 5.0 * np.log10(np.where(good, parallax, 1.0))
         absmag = mags[bands[0]] - distance_modulus

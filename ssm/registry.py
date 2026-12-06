@@ -13,7 +13,17 @@ from __future__ import annotations
 
 from typing import Dict, List, Tuple
 
-from .surveys import decaps, glimpse, jplus, panstarrs, sdss, twomass, unwise, vvv
+from .surveys import (
+    decaps,
+    gaia_phot_astrometry,
+    glimpse,
+    jplus,
+    panstarrs,
+    sdss,
+    twomass,
+    unwise,
+    vvv,
+)
 from .surveys.base import BandSpec, SurveySpec, band_space
 
 #: DO NOT REORDER.  Append only.
@@ -26,18 +36,12 @@ SURVEYS: Tuple[SurveySpec, ...] = (
     decaps.SPEC,
     vvv.SPEC,
     glimpse.SPEC,
+    # Gaia is last, where its bands have always been: appending it here keeps
+    # the emitted band order identical to the old ``GAIA_BANDS`` block.
+    gaia_phot_astrometry.SPEC,
 )
 
 SURVEY_INDEX: Dict[str, int] = {spec.key: i for i, spec in enumerate(SURVEYS)}
-
-#: Gaia's integrated G/BP/RP magnitudes.  These are not downloaded separately:
-#: ``prepare-priors`` already fetches them from GAVO with the positions, and
-#: ``dataset.py`` attaches them as a survey called ``gaia``.
-GAIA_BANDS: Tuple[BandSpec, ...] = (
-    BandSpec("G", "GAIA/GAIA3.G"),
-    BandSpec("BP", "GAIA/GAIA3.Gbp"),
-    BandSpec("RP", "GAIA/GAIA3.Grp"),
-)
 
 
 def surveys() -> Dict[str, SurveySpec]:
@@ -66,8 +70,6 @@ def all_bands() -> List[Tuple[str, str, str, int, float]]:
             bands.append(
                 (spec.key, band.name, band.svo_id, band_space(band), band.ab_offset)
             )
-    for band in GAIA_BANDS:
-        bands.append(("gaia", band.name, band.svo_id, band_space(band), band.ab_offset))
     return bands
 
 

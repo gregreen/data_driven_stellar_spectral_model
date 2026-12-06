@@ -6,6 +6,11 @@ from ssm import registry
 from ssm.surveys.base import BandSpec, SurveySpec
 
 
+def spec_module(spec):
+    """The module implementing ``spec`` (its ``module`` field, or its key)."""
+    return __import__(f"ssm.surveys.{spec.module or spec.key}", fromlist=["__name__"])
+
+
 def test_every_survey_is_well_formed():
     for spec in registry.SURVEYS:
         assert isinstance(spec, SurveySpec)
@@ -17,7 +22,10 @@ def test_every_survey_is_well_formed():
             if band.nanomaggie:
                 assert band.flux_col and band.flux_err_col
             else:
-                assert band.mag_col and band.err_col
+                # A survey may report a magnitude without a magnitude error
+                # (Gaia gives a flux S/N, so its module derives sigma itself).
+                assert band.mag_col and (band.err_col or band.mag_index is not None
+                                         or hasattr(spec_module(spec), "band_values"))
 
 
 def test_survey_keys_unique():

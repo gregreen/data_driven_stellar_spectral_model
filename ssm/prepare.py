@@ -137,8 +137,45 @@ def _nearest_per_star(star_index: np.ndarray, sep: np.ndarray) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # The driver
 # ---------------------------------------------------------------------------
+def _apply_band_masks(key: str, spec, table: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
+    """``table`` with the survey's own per-band mask applied.
+
+    A survey can veto bands that were not vetoable when its table was written
+    -- SDSS gained per-band ``flags`` cuts after its table already existed.  The
+    figure is supposed to show what the cuts keep, so the mask is applied here
+    as well, from the columns ``prepare`` stored (``extra_columns``).  It is a
+    no-op on a table prepared with the current module, and is skipped entirely
+    when the needed columns are absent, so an older table still plots.
+    """
+    import importlib
+
+    try:
+        module = _survey_module(key)
+    except ImportError:
+        return table
+    mask_fn = getattr(module, "band_masks", None)
+    if mask_fn is None:
+        return table
+    if not set(spec.extra_columns).issubset(table):
+        return table
+    try:
+        masks = mask_fn(table, spec)
+    except Exception as exc:  # noqa: BLE001 - a stale table must still plot
+        log.warning("%s: could not re-apply band masks for the figure: %s", key, exc)
+        return table
+
+    out = dict(table)
+    for band, keep in masks.items():
+        for prefix in ("value", "error"):
+            name = f"{prefix}_{band}"
+            if name in out:
+                out[name] = np.where(np.asarray(keep, dtype=bool), out[name], np.nan)
+    return out
+
+
 def _make_overview(key: str, spec, table: Dict[str, np.ndarray], priors: Dict[str, np.ndarray]) -> str | None:
     """Render ``plots/<key>/overview.png``; never raise."""
+    table = _apply_band_masks(key, spec, table)
     try:
         from .config import FILTERS_PATH, diagnostic_dir
 
@@ -314,6 +351,11 @@ def prepare_survey(
         "dec": np.asarray(sub_raw["dec"], dtype=np.float64),
         "sep_arcsec": sub["sep"],
     }
+    # Store the quality columns the cuts were made from, so that the mask can
+    # be re-derived (and re-applied in the overview figure) without refetching.
+    for col in spec.extra_columns:
+        if col in sub_raw:
+            out[col] = np.asarray(sub_raw[col])
     for band, (value, err) in values.items():
         good = np.isfinite(value) & np.isfinite(err) & (err > 0)
         out[f"value_{band}"] = np.where(good, value, np.nan)
@@ -393,22 +435,32 @@ def prepare_survey(
 # ---------------------------------------------------------------------------
 # Survey-module dispatch
 # ---------------------------------------------------------------------------
+def _survey_module(key: str):
+    """The module that implements a survey's hooks.
+
+    Usually ``ssm.surveys.<key>``, but a survey may live in a file with a
+    longer name: the Gaia broadband+astrometry module is ``gaia`` in the band
+    order and ``gaia_phot_astrometry.py`` on disk, because a separate
+    ``gaia_xp.py`` will handle the spectra.
+    """
+    spec = registry.survey(key)
+    name = spec.module or spec.key
+    return __import__(f"ssm.surveys.{name}", fromlist=["__name__"])
+
+
 def spec_cuts(key: str):
-    module = getattr(__import__(f"ssm.surveys.{key}", fromlist=["cuts"]), "cuts", None)
-    return module or default_cuts
+    return getattr(_survey_module(key), "cuts", None) or default_cuts
 
 
 def spec_band_values(key: str):
     from .surveys.base import to_band_values
 
-    module = __import__(f"ssm.surveys.{key}", fromlist=["band_values"])
-    return getattr(module, "band_values", to_band_values)
+    return getattr(_survey_module(key), "band_values", to_band_values)
 
 
 def _survey_fetch(key: str):
     """A module's ``fetch`` hook, when it does not speak TAP."""
-    module = __import__(f"ssm.surveys.{key}", fromlist=["fetch"])
-    return getattr(module, "fetch", None)
+    return getattr(_survey_module(key), "fetch", None)
 
 
 def prepare_all(

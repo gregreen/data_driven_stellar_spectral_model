@@ -90,6 +90,10 @@ class SurveySpec:
     tap_url: str
     tap_table: str
     bands: Tuple[BandSpec, ...]
+    #: Module under ``ssm.surveys`` implementing this survey's hooks.  Defaults
+    #: to ``key``; set it when the file has a longer name (``gaia`` is
+    #: ``gaia_phot_astrometry.py``, because ``gaia_xp.py`` will be separate).
+    module: str = ""
     ra_col: str = "ra"
     dec_col: str = "dec"
     #: Set when the survey table carries a Gaia DR3 source id; the driver then
