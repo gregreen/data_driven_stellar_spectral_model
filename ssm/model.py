@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .calibration import Calibration, init_calibration
 from .config import ModelConfig, WavelengthGrid
 from .extinction import extinction_ratio, initial_dln_r, initial_ln_r0
 from .filters import BandSet
@@ -31,7 +32,12 @@ from .network import (
 @jax.tree_util.register_pytree_node_class
 @dataclass
 class GlobalParams:
-    """Global model parameters (all learned with Adam)."""
+    """Global model parameters (all learned with Adam).
+
+    ``calib`` is a separate pytree child on purpose: it is optimised with its
+    own learning rate and its own freeze/ramp schedule, so it has to be addressable
+    independently of the rest.
+    """
 
     net: dict              # intrinsic-spectrum ResNet
     ln_r0: jnp.ndarray     # (n_wave,) baseline extinction curve
@@ -40,6 +46,7 @@ class GlobalParams:
     shape_a: jnp.ndarray   # (n_band,) linear filter correction
     shape_c: jnp.ndarray   # (n_band,) quadratic filter correction
     parallax_zp: jnp.ndarray  # scalar, mas
+    calib: Calibration     # (n_band,) scale, additive variance floor, nu
 
     # -- pytree protocol, so GlobalParams can cross a jit boundary ----------
     def tree_flatten(self):
@@ -51,6 +58,7 @@ class GlobalParams:
             self.shape_a,
             self.shape_c,
             self.parallax_zp,
+            self.calib,
         )
         return children, None
 
@@ -92,6 +100,9 @@ def init_global(
         shape_a=jnp.zeros((bandset.n_band,), dtype=jnp.float32),
         shape_c=jnp.zeros((bandset.n_band,), dtype=jnp.float32),
         parallax_zp=jnp.asarray(parallax_zp, dtype=jnp.float32),
+        calib=init_calibration(
+            bandset.n_band, cfg, floor=cfg.calib_floor_init
+        ),
     )
 
 

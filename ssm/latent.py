@@ -29,7 +29,7 @@ import jax.numpy as jnp
 
 from .model import latent_ln_f
 from .observables import parallax, photometry
-from .observables.base import Spectrum
+from .observables.base import Block, Spectrum
 
 
 def evaluate_spectrum(gp, u, cfg, lam) -> Spectrum:
@@ -43,24 +43,47 @@ def evaluate_spectrum(gp, u, cfg, lam) -> Spectrum:
     )
 
 
+def prior_block(obs, u, cfg) -> Block:
+    """The harmonized-parameter prior on theta, and the prior on xi.
+
+    Gaussian, hence weight 1.  **This is part of the objective the Gauss-Newton
+    step maximizes**: a star's solution is the maximum of its likelihood times
+    its prior, not of the likelihood alone.
+    """
+    chol = obs["prior_chol"]
+    r_theta = chol.T @ (u[:4] - obs["prior_mean"])
+    r_xi = (u[6] / cfg.xi_scale)[None]
+    r = jnp.concatenate([r_theta, r_xi])
+    return Block(r=r, w=jnp.ones_like(r), deviance=jnp.sum(r**2))
+
+
+def star_blocks(gp, u, obs, cfg, bandset):
+    """``(r, w, deviance)`` for one star, stacked over every observable.
+
+    ``r`` is the whitened residual the Jacobian is taken of, ``w`` the frozen
+    Gauss-Newton weights and ``deviance`` the ``-2 ln`` posterior contribution.
+    """
+    spectrum = evaluate_spectrum(gp, u, cfg, bandset.lam)
+    blocks = (
+        photometry.block(spectrum, obs, bandset),
+        parallax.block(spectrum, obs),
+        prior_block(obs, u, cfg),
+    )
+    return (
+        jnp.concatenate([b.r for b in blocks]),
+        jnp.concatenate([b.w for b in blocks]),
+        sum(b.deviance for b in blocks),
+    )
+
+
 def star_residual(gp, u, obs, cfg, bandset):
     """Whitened residual vector for one star.
 
     Layout: ``[n_band photometry, 1 parallax, 4 theta prior, 1 xi prior]``.
+    The weights are dropped here because this is what ``jax.jacfwd``
+    differentiates, and the weights are held constant across the step.
     """
-    spectrum = evaluate_spectrum(gp, u, cfg, bandset.lam)
-
-    r_phot = photometry.residual(spectrum, obs, bandset)
-    r_par = parallax.residual(spectrum, obs)
-
-    # Gaussian prior on theta, whitened by the lower Cholesky factor of the
-    # precision: |L^T (theta - m)|^2 = (theta - m)^T P (theta - m).
-    chol = obs["prior_chol"]
-    r_theta = chol.T @ (u[:4] - obs["prior_mean"])
-
-    r_xi = (u[6] / cfg.xi_scale)[None]
-
-    return jnp.concatenate([r_phot, r_par[None], r_theta, r_xi])
+    return star_blocks(gp, u, obs, cfg, bandset)[0]
 
 
 def residual_and_jacobian(gp, u, obs, cfg, bandset):
@@ -70,18 +93,25 @@ def residual_and_jacobian(gp, u, obs, cfg, bandset):
 
 
 def star_neg_log_post(gp, u, obs, cfg, bandset):
-    """Objective for reporting and validation (the solver uses the GN form)."""
-    return 0.5 * jnp.sum(star_residual(gp, u, obs, cfg, bandset) ** 2)
+    """The star's ``-ln`` objective (likelihood times prior)."""
+    return 0.5 * star_blocks(gp, u, obs, cfg, bandset)[2]
+
+
+def star_deviance(gp, u, obs, cfg, bandset):
+    """``-2 ln`` of the star's posterior contribution, for the training loss."""
+    return star_blocks(gp, u, obs, cfg, bandset)[2]
 
 
 def gn_step(gp, u, obs, cfg, bandset):
-    """One damped Gauss-Newton step for a single star."""
-    r, jac = residual_and_jacobian(gp, u, obs, cfg, bandset)
+    """One damped, IRLS-weighted Gauss-Newton step for a single star."""
+    r, w, _ = star_blocks(gp, u, obs, cfg, bandset)
+    jac = jax.jacfwd(star_residual, argnums=1)(gp, u, obs, cfg, bandset)
 
-    normal = jac.T @ jac
+    # Sum-of-squares minoriser: 0.5 sum w r^2, so (J^T W J + ridge) d = -J^T W r.
+    normal = jac.T @ (w[:, None] * jac)
     # ``r`` is (data - prediction), so ``jac = -d(prediction)/du``.  The Newton
     # step for 0.5 |r|^2 is therefore -(J^T J)^{-1} J^T r, i.e. rhs = -J^T r.
-    rhs = -(jac.T @ r)
+    rhs = -(jac.T @ (w * r))
 
     ridge = cfg.gn_ridge * jnp.mean(jnp.diag(normal)) + 1e-8
     normal = normal + ridge * jnp.eye(normal.shape[0])

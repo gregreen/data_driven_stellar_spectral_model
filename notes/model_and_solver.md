@@ -87,11 +87,138 @@ The pivot wavelength is recomputed from `T'`, because the AB conversion uses it.
 ## Training schedule
 
 Per batch: `n_gn_steps` Gauss-Newton iterations for every star, then one Adam
-step on the global parameters with the latents held fixed.  Gradient clipping
-(global norm 10) and a learning rate of `1e-4` are needed: Adam's step is ~`lr`
-per coordinate whatever the gradient, and at `1e-3` the extinction curve and the
-per-band shape coefficients walk away within a few epochs.
+step on the global parameters with the latents held fixed.
 
 Latents are stored in a single `(n_star, 7)` array; a batch update is
 `u_all.at[idx].set(u_batch)`, which copies the whole array.  That is fine for
 10^5 stars and is the first thing to change for a 10^6-star run.
+
+## The likelihood
+
+Every photometric band is a **Student-t**, with its own degrees of freedom
+`nu_b`, and a calibrated uncertainty.  For `d` measured axes with whitened
+residual `r` and `chi^2 = |r|^2`,
+
+```
+-2 ln L = (nu+d) ln(1 + chi^2/nu) + ln det Sigma + norm(nu, d)
+norm(nu, d) = -2 [ ln Gamma((nu+d)/2) - ln Gamma(nu/2) - (d/2) ln(nu pi) ]
+```
+
+The `nu -> infinity` limit is `chi^2 + ln det Sigma`, i.e. the Gaussian we had.
+
+**The log-determinant is not optional.**  It was a constant while the
+uncertainties were fixed data, but once the scale is a free parameter it is the
+only term that penalises a large one.  Drop it and every band drives its scale
+to the clamp, because enlarging `sigma` shrinks `chi^2` without cost — an
+improper likelihood that still looks like it is converging.  There is a unit
+test for exactly this (`test_log_det_stops_the_scale_running_away`).
+
+**Gauss-Newton weights.**  For the per-star step the IRLS weight
+
+```
+w = (nu + d) / (nu + chi^2)
+```
+
+is frozen at the current latent value, and the step solves
+`(J^T W J + ridge) delta = -J^T W r`.  With `w` fixed, `0.5 sum w r^2` minorises
+the t deviance and the normal equations stay positive definite; the exact
+Hessian carries a subtracted rank-one term that does not.  The harmonized-
+parameter prior and the `xi` prior are Gaussian, so they enter with `w = 1`:
+the GN step maximises likelihood **times** prior.
+
+Observables return a `Block(r, w, deviance)` (`ssm/observables/base.py`), so a
+new observable declares its own normalisation instead of assuming Gaussianity.
+
+## Uncertainty calibration
+
+Per band, in log space:
+
+```
+ln_scale_b   : sigma -> exp(ln_scale) * sigma
+ln_add_b     : floor^2 = exp(ln_add)          (additive *variance*)
+raw_nu_b     : nu = 2 + softplus(raw_nu)      (structurally > 2)
+
+sigma_eff^2 = (scale * sigma_reported)^2 + floor^2
+```
+
+Initialised to `scale = 1`, `floor = 0.01`, `nu = 25`, which reproduces the old
+hard-coded floor, so step zero is the model we already had.  The floor is no
+longer added at preparation time (`PHOT_ERROR_FLOOR_*` are zero) — leaving it
+there would be degenerate with the learned one.
+
+Priors, deliberately tight — the catalogues are broadly right and the
+calibration absorbs a few per cent, it does not rewrite the error budget:
+
+| parameter | prior |
+|---|---|
+| `ln_scale` | `N(0, 0.1^2)` |
+| `ln_add` | `N(ln 0.01^2, 0.5^2)`, unbounded below |
+| `raw_nu` | `N(anchor, 0.5^2)`, shared anchor `nu = 25` |
+
+At `nu = 25` the softplus is locally linear, so a one-sigma excursion moves
+`nu` by about 0.5: all bands stay near 25 unless the likelihood strongly
+prefers otherwise.
+
+**Freeze and ramp.**  The calibration is a separate `optax` group
+(`multi_transform`, labelled by `ssm.train.param_labels`): frozen for
+`calib_release_frac = 0.25` of the run, then ramped linearly over
+`calib_ramp_frac = 0.05` to `calib_lr_mult = 100` times the base learning rate.
+
+The ramp multiplies the **updates**, not the gradients.  Adam's step is
+`lr m / sqrt(v)`, invariant to a constant rescaling of the gradient, so scaling
+gradients — as the sister project does — only bites through `eps`; the update
+scale is what actually turns the calibration on.
+
+Freezing early matters because the network and the extinction curve are still
+moving by large amounts in the first epochs; letting per-band scales chase those
+transients would bake them in.
+
+## Batch size and the GN sweep
+
+One GN sweep per batch (`n_gn_steps = 1`).  Each sweep costs one spectrum plus
+seven forward-mode tangents, and at a large batch the star solution is already
+near its optimum when the global step is taken; the sister project measured a
+second sweep moving the softened `chi^2` by only ~2 %.  More sweeps belong in
+the offline "refit stars at fixed model" pass, not in the training loop.  Adding
+sweeps under a t is also adding IRLS iterations with a changing `w`, which is a
+second reason to be conservative.
+
+`batch_size = 65536` stars, sized for an A100 with a healthy buffer.  Per star
+the step holds roughly, in float32:
+
+| block | floats |
+|---|---|
+| stacked residual (40 bands + parallax + 5 prior + 51 BP + 55 RP) | 152 |
+| Jacobian, 7 forward-mode tangents | 1 064 |
+| XP whitening factors (BP 1 326 + RP 1 540) | 2 866 |
+| model spectrum tangent, 7 x ~873 grid points | 6 111 |
+| **total** | **~10 200 (41 kB)** |
+
+With XLA temporaries at 3-4x that, 65 536 stars is about 8-11 GB peak.  The
+largest single term is the *spectrum* tangent, not the XP covariances.  The last
+short batch should be padded so the shape never changes and the step is not
+recompiled.
+
+## Flux-dependent zero points (not implemented)
+
+It should eventually be possible to let the calibration depend on how bright the
+star is.  Design, recorded so the API can stay compatible:
+
+* the offset is defined **in magnitudes** and applied as
+  `m_pred -> m_pred - Delta(b, m_pred)`, so a band whose catalogue quotes fluxes
+  sees `Delta` as a multiplicative scale on the predicted flux;
+* linear form `Delta(b, m) = z_b + s_b (m - m_ref_b)`, with `s_b` starting at 0
+  and tightly regularised;
+* the useful extension is a per-band **faint turn-off**,
+  `+ t_b softplus(m - m_turn_b)`, for the well-known failure mode where a
+  pipeline is well calibrated until low S/N and then acquires large non-zero
+  offsets.
+
+Caveat to settle first: a magnitude-dependent zero point is degenerate at first
+order with the filter-shape terms (`a_b`, `c_b`), since both are a linear
+perturbation of the band's effective wavelength.  Any implementation has to fix
+one or constrain the combination.
+
+The seam is already there: every band passes through
+`photometry.predicted_values`, so the change is local to that function plus one
+new parameter array in `GlobalParams`.

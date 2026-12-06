@@ -97,11 +97,14 @@ N_PARAMS = len(PARAM_NAMES)
 ERROR_FLOORS = np.array([0.01, 0.01, 0.04, 0.02], dtype="f8")
 
 #: Photometric error floors, added in quadrature to every band's sigma in its
-#: native space.  The fractional flux floor (0.01) and the magnitude floor
-#: (0.01 mag) are the same size; they stop a very precise measurement from
-#: dominating without touching non-detections (where |flux| is small).
-PHOT_ERROR_FLOOR_FRAC = 0.01
-PHOT_ERROR_FLOOR_MAG = 0.01
+#: native space.  Both are now **zero**: the floor is learned per band during
+#: training (``Calibration.ln_add``, initialised at 0.01 mag), so baking one in
+#: at preparation time would be degenerate with it -- the two could trade
+#: against each other without bound.  Kept as named constants because the
+#: machinery in ``ssm/dataset`` still applies them, and a hand-set floor is
+#: occasionally useful for a diagnostic run.
+PHOT_ERROR_FLOOR_FRAC = 0.0
+PHOT_ERROR_FLOOR_MAG = 0.0
 
 #: The per-star latent vector.  The first four entries are theta; the rest are
 #: the parameters of the observation model.
@@ -206,19 +209,50 @@ class ModelConfig:
     xi_scale: float = 1.0
 
     # --- Gauss-Newton solver for the per-star parameters --------------------
-    n_gn_steps: int = 3
+    #: One sweep per batch is enough: the batch is large, so the global step is
+    #: taken at an almost-converged star solution, and each extra sweep costs a
+    #: spectrum plus seven forward-mode tangents (see notes/model_and_solver.md).
+    n_gn_steps: int = 1
     gn_step: float = 1.0
     gn_ridge: float = 1.0e-3
     gn_trust: float = 0.5
+
+    # --- likelihood: Student-t with a learned scale and floor per band ------
+    #: Degrees of freedom all bands start from, and the (tight) prior that keeps
+    #: them there.  nu = 2 + softplus(raw), so the prior is on the raw
+    #: coordinate, where it is locally linear at nu ~ 25.
+    calib_nu_anchor: float = 25.0
+    calib_nu_prior_sd: float = 0.5
+    #: Prior widths on ln(scale) and ln(additive variance).  Tight on purpose:
+    #: the catalogues are broadly right and the calibration absorbs a few per
+    #: cent, it does not rewrite the error budget.
+    calib_ln_scale_prior_sd: float = 0.1
+    calib_ln_add_prior_sd: float = 0.5
+    #: Additive *sigma* floor the calibration starts from (as a variance).
+    calib_floor_init: float = 0.01
+    #: Calibration is frozen for this fraction of training, then ramped linearly
+    #: to full strength over the next fraction, at ``calib_lr_mult`` times the
+    #: learning rate.  The sister project's production defaults.
+    calib_release_frac: float = 0.25
+    calib_ramp_frac: float = 0.05
+    calib_lr_mult: float = 100.0
 
     # --- Adam on the global parameters -------------------------------------
     # Adam's step is ~lr per coordinate regardless of the gradient scale, and
     # the extinction curve is much stiffer than the network; 1e-3 was unstable.
     learning_rate: float = 1.0e-4
-    grad_clip: float = 10.0
+    #: beta_2 is deliberately not the 0.999 default: averaging over ~1000 steps
+    #: keeps a single anomalous step influencing the step size for a long time.
+    #: With AMSGrad, a spike becomes a one-step event.
+    adam_beta_2: float = 0.99
+    adam_amsgrad: bool = True
+    grad_clip: float = 100.0
     weight_decay: float = 1.0e-5
-    n_epochs: int = 20
-    batch_size: int = 128
+    n_epochs: int = 200
+    #: Stars per batch.  Sized for an A100 with a healthy buffer: the step holds
+    #: ~41 kB per star (residuals, the 7-tangent Jacobian, XP whitening factors
+    #: and spectrum tangents), so 65 536 stars is ~8-11 GB with XLA temporaries.
+    batch_size: int = 65536
     seed: int = 0
     validation_fraction: float = 0.125
 

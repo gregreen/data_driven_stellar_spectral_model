@@ -35,10 +35,11 @@ import numpy as np
 import optax
 
 from . import registry
+from .calibration import calibration_regularization
 from .config import MODELS_DIR, ModelConfig, PLOT_DIR, WavelengthGrid
 from .dataset import load_observations
 from .filters import BandSet, load_band_set
-from .latent import batch_neg_log_post, solve_batch, star_residual
+from .latent import solve_batch, star_deviance
 from .model import GlobalParams, init_global, initial_latent
 from .network import l2_penalty
 
@@ -68,26 +69,75 @@ def regularization(gp: GlobalParams, cfg: ModelConfig, ln_r0_init):
     reg = reg + 0.5 * jnp.mean((gp.shape_a / cfg.sigma_shape) ** 2)
     reg = reg + 0.5 * jnp.mean((gp.shape_c / cfg.sigma_shape) ** 2)
     reg = reg + 0.5 * (gp.parallax_zp / cfg.sigma_parallax_zp) ** 2
+    reg = reg + calibration_regularization(gp.calib, cfg)
     return reg
 
 
-def make_optimizer(cfg: ModelConfig):
-    return optax.chain(
-        optax.clip_by_global_norm(cfg.grad_clip),
-        optax.adamw(
-            learning_rate=cfg.learning_rate, weight_decay=cfg.weight_decay
-        ),
+def param_labels(gp: GlobalParams):
+    """Label every leaf ``"model"`` or ``"calib"`` for ``optax.multi_transform``.
+
+    The two groups differ in learning rate, and the calibration one additionally
+    carries the freeze/ramp schedule.
+    """
+    return GlobalParams(
+        net="model",
+        ln_r0="model",
+        dln_r="model",
+        zp="model",
+        shape_a="model",
+        shape_c="model",
+        parallax_zp="model",
+        calib=jax.tree_util.tree_map(lambda _: "calib", gp.calib),
     )
 
 
-def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init):
-    optimizer = make_optimizer(cfg)
+def calibration_ramp(cfg: ModelConfig, n_steps: int):
+    """1-D schedule: 0 while frozen, then linear to 1 over ``calib_ramp_frac``.
+
+    Applied to the calibration's **updates**, not to its gradients: Adam's step
+    is invariant to a constant rescaling of the gradient, so scaling gradients
+    would not ramp anything.
+    """
+    release = cfg.calib_release_frac * n_steps
+    span = max(1.0, cfg.calib_ramp_frac * n_steps)
+
+    def schedule(count):
+        return jnp.clip((count - release) / span, 0.0, 1.0)
+
+    return schedule
+
+
+def make_optimizer(cfg: ModelConfig, n_steps: int, gp: GlobalParams):
+    """AdamW + AMSGrad, with the calibration in its own frozen/ramped group."""
+    adamw_amsgrad = lambda lr: optax.chain(  # noqa: E731 - reads better inline
+        optax.scale_by_amsgrad(b1=0.9, b2=cfg.adam_beta_2),
+        optax.add_decayed_weights(cfg.weight_decay),
+        optax.scale_by_learning_rate(lr),
+    )
+    transforms = {
+        "model": adamw_amsgrad(cfg.learning_rate),
+        "calib": optax.chain(
+            optax.scale_by_amsgrad(b1=0.9, b2=cfg.adam_beta_2),
+            optax.scale_by_learning_rate(cfg.learning_rate * cfg.calib_lr_mult),
+            optax.scale_by_schedule(calibration_ramp(cfg, n_steps)),
+        ),
+    }
+    return optax.chain(
+        optax.clip_by_global_norm(cfg.grad_clip),
+        optax.multi_transform(transforms, param_labels(gp)),
+    )
+
+
+def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int, gp):
+    optimizer = make_optimizer(cfg, n_steps, gp)
 
     def global_loss(gp, u_batch, obs_batch, ln_r0_init):
-        r = jax.vmap(star_residual, in_axes=(None, 0, 0, None, None))(
+        deviance = jax.vmap(star_deviance, in_axes=(None, 0, 0, None, None))(
             gp, u_batch, obs_batch, cfg, bandset
         )
-        data = 0.5 * jnp.mean(jnp.sum(r**2, axis=1))
+        # 0.5 * deviance, so that the Gaussian limit is exactly the old
+        # 0.5 * chi^2 and the regularization keeps its relative weight.
+        data = 0.5 * jnp.mean(deviance)
         return data + regularization(gp, cfg, ln_r0_init)
 
     @jax.jit
@@ -244,8 +294,22 @@ def train(
 
     gp = calibrate_flux_scale(gp, u_all, obs_all, bandset, cfg)
 
-    step, refit, loss_fn = make_functions(cfg, bandset, ln_r0_init)
-    opt_state = make_optimizer(cfg).init(gp)
+    # The freeze/ramp schedule is defined in steps, so it has to know the budget.
+    n_batch = max(1, len(train_idx) // cfg.batch_size)
+    n_steps = max(1, n_batch * cfg.n_epochs)
+    log.info(
+        "%d steps total (%d batches of %d stars over %d epochs); "
+        "calibration frozen for the first %.0f%% and ramped over the next %.0f%%",
+        n_steps,
+        n_batch,
+        cfg.batch_size,
+        cfg.n_epochs,
+        100 * cfg.calib_release_frac,
+        100 * cfg.calib_ramp_frac,
+    )
+
+    step, refit, loss_fn = make_functions(cfg, bandset, ln_r0_init, n_steps, gp)
+    opt_state = make_optimizer(cfg, n_steps, gp).init(gp)
 
     def batch_obs(idx):
         return {key: obs_all[key][idx] for key in OBS_KEYS}
@@ -262,7 +326,6 @@ def train(
     for epoch in range(cfg.n_epochs):
         t0 = time.time()
         perm = rng.permutation(train_idx)
-        n_batch = len(perm) // cfg.batch_size
         running = 0.0
         for b in range(n_batch):
             idx = jnp.asarray(perm[b * cfg.batch_size : (b + 1) * cfg.batch_size])

@@ -3,9 +3,9 @@
 Each observable is a pure function of **one** evaluation of the underlying
 spectrum:
 
-    def residual(spectrum: Spectrum, data, **static) -> array
+    def block(spectrum: Spectrum, data, **static) -> Block
 
-The driver (``ssm.latent.star_residual``) evaluates
+The driver (``ssm.latent.star_blocks``) evaluates
 
     ln f_lambda(lambda | theta, ln r, E, xi)
 
@@ -34,14 +34,15 @@ Notes on the observables implemented so far
 -------------------------------------------
 ``photometry.py``
     One value per band in the catalog's native space (flux, AB magnitude, or
-    Vega magnitude), diagonal errors, per-band learned zero point and a
-    low-order multiplicative correction to the filter curve.
+    Vega magnitude), a Student-t per band with a learned scale and floor, a
+    per-band learned zero point and a low-order multiplicative correction to
+    the filter curve.
 ``parallax.py``
-    Gaia parallax, ``varpi = parallax_zp + 1/r`` (mas for r in kpc).
+    Gaia parallax, ``varpi = parallax_zp + 1/r`` (mas for r in kpc).  Gaussian.
 ``gaia_xp.py``
-    *Placeholder.*  The intended route is: project ``spectrum.ln_f`` onto the
-    55 + 55 Hermite coefficients through the GaiaXPy basis functions, and use
-    the full coefficient covariance from the archive.
+    The BP/RP coefficient vector, whitened by the coefficient covariance from
+    the archive (``L (c_obs - c_pred)``), with one learned scale per
+    instrument and no floor.
 ``euclid.py``
     *Placeholder.*  Resample ``spectrum.ln_f`` onto the NISP pixel grid and use
     the per-pixel covariance from the archive.
@@ -51,6 +52,31 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass
+class Block:
+    """One observable's contribution to one star's objective.
+
+    Attributes
+    ----------
+    r
+        Whitened residuals, ``(data - prediction) / sigma_eff`` (or the
+        covariance-whitened equivalent), one entry per measured axis.
+    w
+        Gauss-Newton weights, one per residual row.  ``1.0`` for a Gaussian
+        block; ``(nu + d)/(nu + chi^2)`` for a Student-t one.  These are
+        **frozen** at the current latent value: they weight the normal
+        equations, they are not differentiated.
+    deviance
+        ``-2 ln L`` for this block, including the log-determinant of the
+        (parameter-dependent) scale and, for a t block, its normalisation.
+        Masked rows must contribute exactly zero.
+    """
+
+    r: Any
+    w: Any
+    deviance: Any
 
 
 @dataclass
