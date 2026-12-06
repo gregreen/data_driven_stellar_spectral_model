@@ -3,8 +3,12 @@
 This is the generic driver; the survey modules only supply metadata.  Two
 crossmatch routes exist, chosen by ``SurveySpec.gaia_id_col``:
 
-* **Gaia id available.**  The survey is queried in blocks of source ids
-  (``WHERE source_id IN (...)``) and rows are matched by id.
+* **Gaia id available.**  The survey is queried in blocks of source ids, which
+  travel as a TAP **upload** joined server-side on the id.  Never as
+  ``WHERE source_id IN (...)``: an IN list is re-parsed on every call, grows
+  with the block, and is the slowest way to ask.  Rows are matched back on
+  whichever priors column the survey names in ``gaia_id_field`` -- DR4 tables
+  need the DR4 id, tables crossmatched against a DR3 release need the DR3 one.
 * **No Gaia id.**  A standard TAP upload of the block's ``(sid, ra, dec,
   radius)`` is joined server-side with
   ``CONTAINS(POINT(...), CIRCLE(...))``.  The returned ``sid`` already carries
@@ -35,6 +39,7 @@ from pathlib import Path
 from typing import Dict, List
 
 import numpy as np
+from astropy.table import Table
 
 from . import io, registry
 from .config import INTERIM_DIR, PRIORS_PATH, survey_meta_path, survey_path
@@ -65,21 +70,27 @@ def positional_adql(spec: SurveySpec, upload: str = "priors") -> str:
     return f"SELECT {', '.join(cols)} FROM {spec.tap_table} AS t, TAP_UPLOAD.{upload} AS p WHERE {where}"
 
 
-def gaia_id_adql(spec: SurveySpec, ids: np.ndarray) -> str:
-    id_list = ",".join(str(int(i)) for i in ids)
+def gaia_id_adql(spec: SurveySpec) -> str:
+    """Crossmatch by id, with the ids travelling as a TAP **upload**.
+
+    Never as ``WHERE source_id IN (...)``: an IN list is re-parsed by the server
+    on every call, grows with the block, and is the slowest way to ask the
+    question.  The upload table is always called ``ids`` and its single column
+    ``source_id``.
+    """
     cols = [
         f"{spec.gaia_id_alias}.{spec.gaia_id_col} AS gaia_id",
         f"t.{spec.ra_col} AS ra",
         f"t.{spec.dec_col} AS dec",
     ]
     cols += [f"t.{c} AS {c}" for c in spec.select_columns]
-    where = f"{spec.gaia_id_alias}.{spec.gaia_id_col} IN ({id_list})"
+    where = f"{spec.gaia_id_alias}.{spec.gaia_id_col} = u.source_id"
     if spec.gaia_id_link:
         where += f" AND {spec.gaia_id_link}"
     if spec.where:
         where += f" AND ({spec.where})"
     frm = spec.gaia_id_from or f"{spec.tap_table} AS t"
-    return f"SELECT {', '.join(cols)} FROM {frm} WHERE {where}"
+    return f"SELECT {', '.join(cols)} FROM {frm}, TAP_UPLOAD.ids AS u WHERE {where}"
 
 
 # ---------------------------------------------------------------------------
@@ -270,8 +281,22 @@ def prepare_survey(
         if fetch is not None:
             table = fetch(client, idx, priors["ra"][idx], priors["dec"][idx], spec, force=force)
         elif spec.gaia_id_col:
-            adql = gaia_id_adql(spec, priors["source_id"][idx])
-            table = client.query(adql, force=force)
+            if spec.gaia_id_field not in priors:
+                raise KeyError(
+                    f"survey {key!r} matches on priors['{spec.gaia_id_field}'], "
+                    "which this priors file does not have; rebuild the priors"
+                )
+            ids = np.asarray(priors[spec.gaia_id_field], dtype=np.int64)[idx]
+            ids = ids[ids > 0]
+            adql = gaia_id_adql(spec)
+            if len(ids) == 0:
+                table = Table()
+            else:
+                table = client.query(
+                    adql,
+                    uploads={"ids": Table({"source_id": ids})},
+                    force=force,
+                )
         else:
             upload = position_upload(
                 idx,
@@ -299,8 +324,9 @@ def prepare_survey(
     # --- associate rows with training stars ------------------------------
     if spec.gaia_id_col:
         gid = np.asarray(raw["gaia_id"], dtype=np.int64)
-        order = np.argsort(priors["source_id"])
-        sorted_ids = np.asarray(priors["source_id"])[order]
+        key_ids = np.asarray(priors[spec.gaia_id_field], dtype=np.int64)
+        order = np.argsort(key_ids)
+        sorted_ids = key_ids[order]
         pos = np.clip(np.searchsorted(sorted_ids, gid), 0, len(sorted_ids) - 1)
         valid = sorted_ids[pos] == gid
         star_index = np.full(len(gid), -1, dtype=np.int64)

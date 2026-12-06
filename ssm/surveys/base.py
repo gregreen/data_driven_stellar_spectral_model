@@ -96,9 +96,14 @@ class SurveySpec:
     module: str = ""
     ra_col: str = "ra"
     dec_col: str = "dec"
-    #: Set when the survey table carries a Gaia DR3 source id; the driver then
-    #: queries ``WHERE source_id IN (...))`` instead of uploading positions.
+    #: Set when the survey table carries a Gaia source id; the driver then
+    #: joins an uploaded id table against it instead of uploading positions.
     gaia_id_col: Optional[str] = None
+    #: Which *priors* column holds the id to upload and match on.  Gaia
+    #: renumbers sources between releases, so a DR4 table must be queried with
+    #: DR4 ids (``source_id_dr4``) while the crossmatch tables built against a
+    #: DR3 release must be queried with DR3 ids (the default ``source_id``).
+    gaia_id_field: str = "source_id"
     #: Alias of the table that holds ``gaia_id_col`` (default: the photometry
     #: table, aliased ``t``).  When the id lives in a separate crossmatch table
     #: this is that table's alias, e.g. ``"x"``.

@@ -10,6 +10,9 @@ why it had no `cuts`, no `band_masks`, and no stored quality columns.
 This note records the replacement: **`ssm/surveys/gaia_phot_astrometry.py`** owns
 everything Gaia, and the priors module keeps only positions.
 
+NOTE: Never use the `WHERE source_id in (...)` pattern. This pattern is strictly verboten,
+      as it produces very slow queries. Use TAP uploads instead.
+
 ## Decisions
 
 | question | decision |
@@ -57,9 +60,9 @@ error column.
 ## How it is wired
 
 * The survey table carries the star's own `source_id`, so
-  `SurveySpec.gaia_id_col = "source_id"` makes the generic driver query
-  `WHERE source_id IN (...)` and associate on the id (separation 0).  DR4 reuses
-  Gaia's source ids, so no translation is needed for the common case;
+  `SurveySpec.gaia_id_col = "source_id"` makes the generic driver query and associates
+  on the id (separation 0). DR4 does not use the same source IDs as DR3, so caution
+  is required here!
   `data/raw/gaia_xp/dr3_to_dr4.npz` remains for the exceptions.
 * `SurveySpec.module` (new field) names the implementing file, because the survey
   key stays `gaia` while the file is `gaia_phot_astrometry.py`.

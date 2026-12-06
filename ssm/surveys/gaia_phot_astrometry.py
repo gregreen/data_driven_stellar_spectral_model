@@ -72,7 +72,10 @@ SPEC = SurveySpec(
     tap_url=TAP_URL,
     tap_table=TAP_TABLE,
     # The table carries the star's own id: associate on it, not on position.
+    # The id is DR4's, which is not the DR3 id the harmonized catalogue is keyed
+    # on -- hence ``gaia_id_field``.
     gaia_id_col="source_id",
+    gaia_id_field="source_id_dr4",
     bands=(
         # DR4 passbands exist at SVO and are used; Gaia's G/BP/RP are the same
         # physical bands, but the DR4 calibration is what these magnitudes mean.

@@ -31,6 +31,7 @@ from .config import (
     HARMONIZED_CATALOG,
     N_PARAMS,
     PRIORS_PATH,
+    RAW_DIR,
 )
 from .surveys.gaia_phot_astrometry import TAP_TABLE as GAIA_TABLE
 from .surveys.gaia_phot_astrometry import TAP_URL as GAIA_TAP
@@ -45,6 +46,34 @@ GAIA_COLUMNS = (
     "ra",
     "dec",
 )
+
+
+def dr4_source_ids(dr3_ids: np.ndarray) -> np.ndarray:
+    """DR4 source id for every DR3 id, or ``-1`` where there is no counterpart.
+
+    Gaia **renumbers sources between releases**: a DR3 id is not a DR4 id, and
+    querying ``gaiadr4.gaia_source`` with the former silently returns nothing
+    for about 2.4 % of our sample.  ``dr3_to_dr4.npz`` (built during the XP
+    harvest) holds the correspondence; it resolves all 318 290 of ours.
+    """
+    path = RAW_DIR / "gaia_xp" / "dr3_to_dr4.npz"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} is needed to translate DR3 ids into DR4 ids; rebuild it "
+            "with the XP harvest"
+        )
+    mapping = np.load(path)
+    dr3, dr4 = mapping["dr3_source_id"], mapping["source_id"]
+    keep = dr4 > 0
+    order = np.argsort(dr3[keep])
+    sorted_dr3, sorted_dr4 = dr3[keep][order], dr4[keep][order]
+
+    ids = np.asarray(dr3_ids, dtype=np.int64)
+    pos = np.clip(np.searchsorted(sorted_dr3, ids), 0, max(len(sorted_dr3) - 1, 0))
+    found = sorted_dr3[pos] == ids
+    out = np.full(len(ids), -1, dtype=np.int64)
+    out[found] = sorted_dr4[pos[found]]
+    return out
 
 
 def _read_harmonized_ids(path: Path = HARMONIZED_CATALOG) -> np.ndarray:
@@ -127,6 +156,11 @@ def _fetch_gaia(
     # A TAP service is free to return the uploaded rows in any order, and the
     # ESA archive does.  Everything downstream assumes the arrays line up with
     # ``ids``, so realign here by source_id rather than trusting the order.
+    #
+    # Ids that do not come back are **kept, as NaN**, rather than dropped: the
+    # priors row set is the spine every survey's ``star_index`` refers to, so a
+    # row disappearing here silently invalidates every prepared table.  About
+    # 2.4 % of our DR3 ids have no ``gaiadr4.gaia_source`` row.
     out = {name: np.asarray(table[name]) for name in table.colnames}
     returned = np.asarray(out["source_id"], dtype=np.int64)
     requested = np.asarray(ids, dtype=np.int64)
@@ -136,10 +170,20 @@ def _fetch_gaia(
     found = sorted_ids[pos] == requested
     if not np.all(found):
         log.warning(
-            "%d of %d requested ids came back from Gaia", int(found.sum()), len(requested)
+            "%d of %d requested ids have no Gaia DR4 row; their positions stay NaN",
+            int((~found).sum()),
+            len(requested),
         )
-    keep = order[pos[found]]
-    return {name: values[keep] for name, values in out.items()}
+
+    aligned = {}
+    for name, values in out.items():
+        template = np.full((len(requested),) + values.shape[1:], np.nan, dtype=float)
+        if values.dtype.kind in "iub":
+            template = np.full((len(requested),) + values.shape[1:], -1, dtype=np.int64)
+        template[found] = values[order][pos[found]]
+        aligned[name] = template
+    aligned["has_dr4"] = found
+    return aligned
 
 
 def _prior_covariance(cov: np.ndarray, measured: np.ndarray) -> np.ndarray:
@@ -237,20 +281,22 @@ def build_priors(
         sampled_ids = ids[coin]
 
     log.info("Querying Gaia for %d stars in blocks of %d", n_draw, block_size)
-    gaia = _fetch_gaia(sampled_ids, block_size=block_size, force=force)
+    dr4 = dr4_source_ids(sampled_ids)
+    log.info(
+        "%d/%d of the sample have a DR4 counterpart",
+        int((dr4 > 0).sum()),
+        len(dr4),
+    )
+    gaia = _fetch_gaia(
+        np.where(dr4 > 0, dr4, -1), block_size=block_size, force=force
+    )
 
-    # Keep only stars the Gaia service returned.
-    order = np.argsort(np.asarray(gaia["source_id"], dtype=np.int64))
-    gaia_ids = np.asarray(gaia["source_id"], dtype=np.int64)[order]
-    pos = np.searchsorted(gaia_ids, sampled_ids)
-    pos = np.clip(pos, 0, len(gaia_ids) - 1)
-    found = gaia_ids[pos] == sampled_ids
-    log.info("Gaia returned %d/%d stars", int(found.sum()), len(sampled_ids))
-
-    sampled_ids = sampled_ids[found]
-    coin = coin[found]
-    for key in gaia:
-        gaia[key] = np.asarray(gaia[key])[order][pos[found]]
+    # Ids with no DR4 row are kept with NaN positions (see ``_fetch_gaia``):
+    # dropping them would renumber the whole sample and invalidate every
+    # prepared survey table, whose ``star_index`` refers to these rows.
+    log.info(
+        "Gaia returned %d/%d stars", int(np.sum(gaia["has_dr4"])), len(sampled_ids)
+    )
 
     if n_plane > 0:
         from astropy.coordinates import SkyCoord
@@ -287,8 +333,12 @@ def build_priors(
 
     data = {
         "source_id": sampled_ids,
+        #: The id every DR4 table is keyed on.  Surveys that match on a Gaia id
+        #: declare which column they mean via ``SurveySpec.gaia_id_field``.
+        "source_id_dr4": dr4,
         "ra": np.asarray(gaia["ra"], dtype=np.float64),
         "dec": np.asarray(gaia["dec"], dtype=np.float64),
+        "has_dr4": np.asarray(gaia["has_dr4"], dtype=bool),
         "x": rows["x"],
         "cov_x": cov,
         "measured": rows["measured"],
