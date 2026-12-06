@@ -192,10 +192,12 @@ def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
     ax = axes[0]
     teffs = np.asarray(SPECTRUM_TEFF, dtype=float)
     flux = spectra(teffs, main_sequence_logg(teffs), np.zeros_like(teffs))
-    norm = Normalize(vmin=teffs.min(), vmax=teffs.max())
+    # The colour bar is in units of 1000 K: the interesting range is 3-20 kK and
+    # two-digit numbers read faster than four.
+    norm = Normalize(vmin=teffs.min() / 1000.0, vmax=teffs.max() / 1000.0)
     cmap = _plt().get_cmap("coolwarm_r")
     for t, f in zip(teffs, flux):
-        ax.plot(lam_um, f, lw=1.0, color=cmap(norm(t)))
+        ax.plot(lam_um, f, lw=1.0, color=cmap(norm(t / 1000.0)))
     _wavelength_axis(ax, float(lam_um.min()), float(lam_um.max()))
     # Log flux: the spectra span more than a decade between the blue end and
     # the Rayleigh-Jeans tail, and the temperature-dependent slope is the whole
@@ -206,6 +208,7 @@ def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
     ax.set_ylabel(
         r"$F_\lambda$ (1 kpc) [$10^{-18}$ W m$^{-2}$ nm$^{-1}$]", fontsize=8
     )
+    ax.set_xlabel(r"wavelength [$\mathrm{\mu}$m]", fontsize=8)
     ax.set_title(
         r"solar [Fe/H], [$\alpha$/Fe], main-sequence $\log g$", fontsize=8
     )
@@ -213,7 +216,7 @@ def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
     ax.grid(alpha=0.2)
     fig.colorbar(
         ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation="horizontal",
-        pad=0.30, fraction=0.05, label=r"$T_\mathrm{eff}$ (K)",
+        pad=0.10, fraction=0.07, label=r"$T_\mathrm{eff}$ (1000 K)",
     ).ax.tick_params(labelsize=7)
 
     # -- metallicities ----------------------------------------------------
@@ -227,13 +230,18 @@ def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
     for z, r in zip(fehs, ratio):
         ax.plot(lam_um, r, lw=1.0, color=cmap(norm(z)))
     _wavelength_axis(ax, float(lam_um.min()), float(lam_um.max()))
+    # Log, like the panel beside it: the metal lines move the flux by a few per
+    # cent and the ratio is not symmetric about one, so equal multiplicative
+    # changes should be equal distances.
+    ax.set_yscale("log")
     ax.set_ylabel(r"$F_\lambda$ / $F_\lambda(\mathrm{[Fe/H]}=0)$", fontsize=8)
+    ax.set_xlabel(r"wavelength [$\mathrm{\mu}$m]", fontsize=8)
     ax.set_title("metallicity, solar-like otherwise", fontsize=8)
     ax.tick_params(labelsize=7)
     ax.grid(alpha=0.2)
     fig.colorbar(
         ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation="horizontal",
-        pad=0.30, fraction=0.05, label="[Fe/H]",
+        pad=0.10, fraction=0.07, label="[Fe/H]",
     ).ax.tick_params(labelsize=7)
 
 
@@ -250,7 +258,12 @@ def progress_figure(
     """Draw and save the four-panel progress figure.  Never raises."""
     try:
         plt = _plt()
-        fig, axes = plt.subplots(2, 2, figsize=(13, 8))
+        # Taller, with the extra height given to the spectrum panels: the top row
+        # is two loss curves that need only a few inches, while the bottom row is
+        # where the model's shape is actually judged.
+        fig, axes = plt.subplots(
+            2, 2, figsize=(13, 11), gridspec_kw={"height_ratios": [1.0, 1.7]}
+        )
 
         ax, other = _panel_loss(axes[0, 0], history, penalty_groups, linear_penalty=False)
         handles, labels = ax.get_legend_handles_labels()

@@ -91,6 +91,7 @@ def init_global(
         width=cfg.width,
         n_blocks=cfg.n_blocks,
         out_bias=np.zeros(len(grid)),
+        out_scale=cfg.out_init_scale,
     )
     return GlobalParams(
         net=net,

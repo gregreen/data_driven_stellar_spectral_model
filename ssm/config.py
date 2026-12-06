@@ -285,6 +285,46 @@ class ModelConfig:
 
     # --- regularization -----------------------------------------------------
     l2_net: float = 1.0e-5
+    #: Multiplier on the output layer's initial weights.  The layer maps
+    #: ``width`` features to one value per wavelength bin, so a full-size
+    #: Gaussian init makes the model's first spectrum **white noise along the
+    #: grid**, not a smooth correction to the blackbody: measured roughness
+    #: ``mean|d lnF/d ln lambda|`` of 1e2-1e3 at initialisation.  At 0.01 the
+    #: model starts within a few per cent of a blackbody and has to learn the
+    #: departure, which is what we want the smoothness prior to allow.
+    out_init_scale: float = 0.01
+    #: Smoothness of the intrinsic spectrum, in wavelength and in stellar type.
+    #: The network only ever sees 40 band integrals, so everything between them
+    #: -- including 83 % of the grid, which *is* inside the filter coverage --
+    #: is unconstrained unless the function itself is penalised.  All four terms
+    #: are integrals over ``ln lambda`` divided by the grid extent, so their
+    #: values do not change when the wavelength sampling is refined.
+    #:
+    #: ``lambda_1`` is the squared log-slope (the "spring" between neighbouring
+    #: wavelengths); ``lambda_2`` is the squared curvature.  Their *scales* are
+    #: not comparable: on the grid (R = 300, so d ln lambda = 1/300) a spectrum
+    #: with roughness 4 has P1 ~ 14 but P2 ~ 3e5, because the curvature of a
+    #: grid-scale zigzag carries a factor 1/(d ln lambda)^2.  A 10:1 ratio
+    #: between the coefficients is therefore meaningless, and at 1e-2/1e-3 the
+    #: split of the resulting penalty was 0.14 (P1) to 312 (P2) -- all of the
+    #: distortion came from the curvature term.
+    #:
+    #: At the weights below, a converged fit at that roughness pays ~0.014 +
+    #: ~3, i.e. a few per cent of the likelihood: enough to break ties in the
+    #: directions the 40 bands leave free, not enough to reshape the fit.
+    smooth_lambda_1: float = 1.0e-3
+    smooth_lambda_2: float = 1.0e-5
+    #: ``theta_1`` penalizes the *dispersion* of the stellar-type gradient across
+    #: the sample (std, not mean, so there is no reward for flattening the model),
+    #: ``theta_2`` the rate at which that gradient changes with stellar type.
+    #: Off by default: they cost an extra eight tangents per spectrum, and the
+    #: two wavelength terms have to be tuned first.
+    smooth_theta_1: float = 0.0
+    smooth_theta_2: float = 0.0
+    #: Fraction of each batch on which the smoothness terms are evaluated.  They
+    #: are averages over stars, so a subsample is unbiased and its noise averages
+    #: out over steps; this keeps the cost proportional to the batch size.
+    smooth_fraction: float = 0.125
     l2_ln_r0: float = 1.0e-3
     smooth_ln_r0: float = 1.0e-2
     l2_dln_r: float = 1.0e-2

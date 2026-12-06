@@ -61,8 +61,19 @@ def init_network(
     width: int,
     n_blocks: int,
     out_bias: np.ndarray,
+    out_scale: float = 0.01,
 ) -> dict:
-    """Initialize the residual MLP as a nested dict of arrays (a JAX pytree)."""
+    """Initialize the residual MLP as a nested dict of arrays (a JAX pytree).
+
+    ``out_scale`` multiplies the output layer.  It matters more than it looks:
+    the layer maps ``width`` features to *one value per wavelength bin*, so a
+    Gaussian init makes the model's first spectrum a random vector in
+    R^(n_wave) -- white noise along the grid rather than a smooth correction to
+    the blackbody.  The measured consequence was an initial roughness of
+    ``mean|d lnF / d ln lambda|`` around 1e2-1e3, which is what the smoothness
+    prior then spent all its effort fighting.  At 0.01 the initial spectrum is
+    within a few per cent of a blackbody, and the departure has to be learned.
+    """
     keys = jax.random.split(key, 2 + 2 * n_blocks)
 
     def dense(k, fan_in, fan_out):
@@ -81,7 +92,11 @@ def init_network(
             for i in range(n_blocks)
         ],
         "out": {
-            "w": jax.random.normal(keys[1], (width, n_out)) * jnp.sqrt(2.0 / width) * 0.1,
+            "w": (
+                jax.random.normal(keys[1], (width, n_out))
+                * jnp.sqrt(2.0 / width)
+                * out_scale
+            ),
             "b": jnp.asarray(out_bias, dtype=jnp.float32),
         },
     }

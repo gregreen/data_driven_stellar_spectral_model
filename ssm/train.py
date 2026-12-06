@@ -41,7 +41,7 @@ from .config import MODELS_DIR, ModelConfig, PLOT_DIR, WavelengthGrid
 from .dataset import load_observations
 from .filters import BandSet, load_band_set
 from .latent import solve_batch, star_deviance
-from .model import GlobalParams, init_global, initial_latent
+from .model import GlobalParams, init_global, initial_latent, intrinsic_ln_f
 from .network import l2_penalty
 
 log = logging.getLogger(__name__)
@@ -64,19 +64,138 @@ OBS_KEYS = (
 #: Order of the penalty groups in the history, the progress bar and the
 #: figures.  Changing it is cosmetic; the grouping itself is what keeps the
 #: figure readable (eight separate curves would be a scribble).
-PENALTY_GROUPS = ("network", "extinction", "photometry", "parallax", "calibration")
+PENALTY_GROUPS = (
+    "network",
+    "smoothness",
+    "extinction",
+    "photometry",
+    "parallax",
+    "calibration",
+)
 
 
-def regularization_terms(gp: GlobalParams, cfg: ModelConfig, ln_r0_init) -> Dict[str, jnp.ndarray]:
+def _spectrum_batch(gp: GlobalParams, theta, cfg: ModelConfig, bandset: BandSet):
+    """Intrinsic spectra of a batch of stellar parameters, shape ``(S, n_grid)``.
+
+    Intrinsic, not observed: distance and extinction are deliberately excluded.
+    The first differences make the flux offset and ``ln r`` irrelevant anyway,
+    but extinction is a wavelength-dependent factor, so leaving it in would make
+    these terms say something about the extinction curve -- which already has
+    its own penalties (``extinction``).  Restricting to the intrinsic spectrum
+    also makes them pure functions of ``theta``, which is what the theta terms
+    below assume.
+    """
+    return jax.vmap(lambda t: intrinsic_ln_f(gp, t, cfg, bandset.lam))(theta)
+
+
+def _lambda_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_sub):
+    """``(P1, P2)``: roughness of the spectrum in wavelength.
+
+    Both are written as integrals over ``ln lambda``, divided by the extent of
+    the grid, so their value does not depend on how finely the grid is sampled:
+    raising ``resolving_power`` from 300 to 1000 leaves them (to first order)
+    unchanged, which is what makes the weights transferable.
+
+        P1 = < (1/L) int (d lnF / d ln lambda)^2 d ln lambda >
+        P2 = < (1/L) int (d^2 lnF / d ln lambda^2)^2 d ln lambda >
+
+    A blackbody changes ``ln F_lambda`` by only a few over this grid, so a
+    physical spectrum has ``P1`` of order one; the over-fitted spectra this was
+    written for sit at 1e5 and above.
+    """
+    lam = bandset.lam
+    dln = jnp.diff(jnp.log(lam))
+    extent = jnp.sum(dln)
+
+    ln_f = _spectrum_batch(gp, u_sub[:, :4], cfg, bandset)
+    slope = jnp.diff(ln_f, axis=1) / dln[None, :]
+    p1 = jnp.mean(jnp.sum(slope**2 * dln[None, :], axis=1)) / extent
+
+    curvature = (ln_f[:, 2:] - 2.0 * ln_f[:, 1:-1] + ln_f[:, :-2]) / dln[None, 1:] ** 2
+    p2 = jnp.mean(jnp.sum(curvature**2 * dln[None, 1:], axis=1)) / extent
+    return p1, p2
+
+
+def _theta_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_sub):
+    """``(D1, D2)``: how the spectrum varies with stellar type.
+
+    For each star and each parameter ``i``, the wavelength-integrated gradient
+    norm is ``n_i = sqrt((1/L) int (d lnF / d theta_i)^2 d ln lambda)``.  Then
+
+        D1 = sum_i n_i^2,          D2 = sum_ij (d n_i / d theta_j)^2
+
+    and the loss uses ``std(D1)`` across stars plus ``mean(D2)``.  The standard
+    deviation rather than the mean is the point: it asks for the gradients to be
+    *uniform* across stellar type, not small, so there is no reward for flattening
+    the model toward a featureless spectrum.
+
+    Expensive (four tangents to get ``n``, four more to differentiate it), so it
+    is only computed when one of its weights is non-zero -- see the Python-level
+    branch, which is resolved at trace time.
+    """
+    lam = bandset.lam
+    dln = jnp.diff(jnp.log(lam))
+    extent = jnp.sum(dln)
+
+    def gradient_norm(theta):
+        jac = jax.jacfwd(lambda t: intrinsic_ln_f(gp, t, cfg, lam))(theta)
+        return jnp.sqrt(jnp.sum(jac**2 * dln[:, None], axis=0) / extent)
+
+    def per_star(theta):
+        n = gradient_norm(theta)
+        return jnp.sum(n**2), jnp.sum(jax.jacfwd(gradient_norm)(theta) ** 2)
+
+    d1, d2 = jax.vmap(per_star)(u_sub[:, :4])
+    return d1, d2
+
+
+def smoothness_terms(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_batch):
+    """The four smoothness penalties, evaluated on a subsample of the batch.
+
+    These are means (or a standard deviation) over stars, so a subsample is an
+    unbiased estimate whose noise averages out over steps, and it keeps the
+    second derivative terms off the critical path.  The subsample is a prefix of
+    the batch, which is itself a random draw from a permuted index array, so the
+    prefix is itself a random sample -- no extra bookkeeping needed.
+    """
+    n_sub = max(1, int(cfg.smooth_fraction * u_batch.shape[0]))
+    u_sub = u_batch[:n_sub]
+
+    p1, p2 = _lambda_smoothness(gp, cfg, bandset, u_sub)
+    if cfg.smooth_theta_1 or cfg.smooth_theta_2:
+        d1, d2 = _theta_smoothness(gp, cfg, bandset, u_sub)
+        theta1 = cfg.smooth_theta_1 * jnp.std(d1)
+        theta2 = cfg.smooth_theta_2 * jnp.mean(d2)
+    else:
+        theta1 = jnp.zeros(())
+        theta2 = jnp.zeros(())
+    return {
+        "lambda_1": cfg.smooth_lambda_1 * p1,
+        "lambda_2": cfg.smooth_lambda_2 * p2,
+        "theta_1": theta1,
+        "theta_2": theta2,
+    }
+
+
+def regularization_terms(
+    gp: GlobalParams, cfg: ModelConfig, ln_r0_init, bandset: BandSet, u_batch
+) -> Dict[str, jnp.ndarray]:
     """Penalty terms, one number per category.
 
     Grouped rather than summed straight away so the history and the progress
     figure can say *which* prior is doing the work: a fit that stalls is either
     the network fighting its L2 or the calibration pushing its bounds, and the
     total alone cannot tell them apart.
+
+    The smoothness terms are functions of the *stellar parameters as well as the
+    network*, but they are deliberately not part of the per-star objective: the
+    Gauss-Newton step maximizes each star's own posterior (data times catalog
+    prior) and must not be steered by a prior on the global function.
     """
+    smooth = smoothness_terms(gp, cfg, bandset, u_batch)
     return {
         "network": cfg.l2_net * l2_penalty(gp.net),
+        "smoothness": sum(smooth.values()),
         "extinction": (
             cfg.l2_ln_r0 * jnp.mean((gp.ln_r0 - ln_r0_init) ** 2)
             + cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
@@ -92,8 +211,8 @@ def regularization_terms(gp: GlobalParams, cfg: ModelConfig, ln_r0_init) -> Dict
     }
 
 
-def regularization(gp: GlobalParams, cfg: ModelConfig, ln_r0_init):
-    terms = regularization_terms(gp, cfg, ln_r0_init)
+def regularization(gp: GlobalParams, cfg: ModelConfig, ln_r0_init, bandset: BandSet, u_batch):
+    terms = regularization_terms(gp, cfg, ln_r0_init, bandset, u_batch)
     return sum(terms[name] for name in PENALTY_GROUPS)
 
 
@@ -162,7 +281,7 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
         # 0.5 * deviance, so that the Gaussian limit is exactly the old
         # 0.5 * chi^2 and the regularization keeps its relative weight.
         nll = 0.5 * jnp.mean(deviance)
-        terms = regularization_terms(gp, cfg, ln_r0_init)
+        terms = regularization_terms(gp, cfg, ln_r0_init, bandset, u_batch)
         total = nll + sum(terms[name] for name in PENALTY_GROUPS)
         # ``aux`` carries the breakdown out of the same forward pass: splitting
         # the loss into the pieces would otherwise cost another evaluation.
