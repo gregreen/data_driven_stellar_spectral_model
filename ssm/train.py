@@ -337,7 +337,7 @@ def train(
         100 * cfg.calib_ramp_frac,
     )
 
-    step, refit, loss_fn = make_functions(cfg, bandset, ln_r0_init, n_steps, gp)
+    step, refit, evaluate = make_functions(cfg, bandset, ln_r0_init, n_steps, gp)
     opt_state = make_optimizer(cfg, n_steps, gp).init(gp)
 
     def batch_obs(idx):

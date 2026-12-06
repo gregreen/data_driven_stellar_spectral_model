@@ -197,7 +197,15 @@ def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
     for t, f in zip(teffs, flux):
         ax.plot(lam_um, f, lw=1.0, color=cmap(norm(t)))
     _wavelength_axis(ax, float(lam_um.min()), float(lam_um.max()))
-    ax.set_ylabel(r"$F_\lambda$ (1 kpc, arbitrary)", fontsize=8)
+    # Log flux: the spectra span more than a decade between the blue end and
+    # the Rayleigh-Jeans tail, and the temperature-dependent slope is the whole
+    # point of the panel.
+    ax.set_yscale("log")
+    # The model's internal unit, stated on the axis so the panel is readable
+    # without going back to the README: 1e-18 W m^-2 nm^-1 at 1 kpc.
+    ax.set_ylabel(
+        r"$F_\lambda$ (1 kpc) [$10^{-18}$ W m$^{-2}$ nm$^{-1}$]", fontsize=8
+    )
     ax.set_title(
         r"solar [Fe/H], [$\alpha$/Fe], main-sequence $\log g$", fontsize=8
     )
