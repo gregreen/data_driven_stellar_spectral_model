@@ -208,6 +208,15 @@ class ModelConfig:
     #: add a prior from a 3-D dust map (e.g. Bayestar19) and CSFD.
     xi_scale: float = 1.0
 
+    # --- hard bounds on the latent ------------------------------------------
+    #: A Student-t likelihood is deliberately flat in its tails, so a star whose
+    #: prediction is badly wrong can walk a very long way in theta or xi at
+    #: almost no cost in deviance.  These bounds keep it where the model still
+    #: means something.  Generous on purpose: 10 prior sigmas on theta, and a
+    #: flux offset of a factor twenty.
+    theta_bound_sigmas: float = 10.0
+    xi_bound: float = 3.0
+
     # --- Gauss-Newton solver for the per-star parameters --------------------
     #: One sweep per batch is enough: the batch is large, so the global step is
     #: taken at an almost-converged star solution, and each extra sweep costs a
@@ -215,6 +224,14 @@ class ModelConfig:
     n_gn_steps: int = 1
     gn_step: float = 1.0
     gn_ridge: float = 1.0e-3
+    #: Absolute ridge floor.  The relative term vanishes along a direction the
+    #: data do not constrain; without a floor the solve can return whatever the
+    #: round-off says.
+    gn_ridge_abs: float = 1.0e-6
+    #: The trust region is ``gn_trust * (1 + |u|)``: a coordinate may move by
+    #: about half its own magnitude per step.  The old bound was absolute on
+    #: every coordinate, which still allowed a star to jump many nepers of flux
+    #: offset in one iteration.
     gn_trust: float = 0.5
 
     # --- likelihood: Student-t with a learned scale and floor per band ------

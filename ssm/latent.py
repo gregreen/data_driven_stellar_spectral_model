@@ -31,6 +31,12 @@ from .model import latent_ln_f
 from .observables import parallax, photometry
 from .observables.base import Block, Spectrum
 
+#: Hard limits on the two log coordinates, in ln(kpc) and ln(nepers of E).
+#: With no prior on E these only stop a star whose data do not constrain it
+#: from running to infinity; r in [1e-5, 1e3] kpc, E in [1e-6, 20].
+DISTANCE_BOUNDS = (-11.5, 6.9)
+EXTINCTION_BOUNDS = (-13.8, 3.0)
+
 
 def evaluate_spectrum(gp, u, cfg, lam) -> Spectrum:
     """Evaluate the underlying spectrum **once** for one star.
@@ -113,18 +119,52 @@ def gn_step(gp, u, obs, cfg, bandset):
     # step for 0.5 |r|^2 is therefore -(J^T J)^{-1} J^T r, i.e. rhs = -J^T r.
     rhs = -(jac.T @ (w * r))
 
-    ridge = cfg.gn_ridge * jnp.mean(jnp.diag(normal)) + 1e-8
+    ridge = cfg.gn_ridge * jnp.mean(jnp.diag(normal)) + cfg.gn_ridge_abs
     normal = normal + ridge * jnp.eye(normal.shape[0])
     delta = jnp.linalg.solve(normal, rhs)
-    delta = jnp.clip(delta, -cfg.gn_trust, cfg.gn_trust)
+    # A singular system is a numerical accident, not a direction to move in:
+    # where the solve returned a non-finite value, take no step at all.  Without
+    # this the NaN goes straight into the latent and from there into every
+    # subsequent batch, since latents are carried between steps.
+    delta = jnp.where(jnp.isfinite(delta), delta, 0.0)
+    # Trust region, scaled by the coordinate's own magnitude: a parameter near
+    # zero may move a little, a large one proportionally further.  An absolute
+    # bound let a star jump thirteen nepers of flux offset in one iteration.
+    reach = cfg.gn_trust * (1.0 + jnp.abs(u))
+    delta = jnp.clip(delta, -reach, reach)
 
-    u_new = u + cfg.gn_step * delta
-    # Numerical guards on the log-parameters (not priors): r in [1e-5, 1e3] kpc
-    # and E in [1e-6, 20] nepers.  With no prior on E, these only stop a star
-    # whose data do not constrain it from running to an infinite value.
-    u_new = u_new.at[4].set(jnp.clip(u_new[4], -11.5, 6.9))
-    u_new = u_new.at[5].set(jnp.clip(u_new[5], -13.8, 3.0))
-    return u_new
+    return clip_latent(u + cfg.gn_step * delta, cfg)
+
+
+def clip_latent(u, cfg):
+    """Keep a latent inside the region where the model means something.
+
+    A Student-t likelihood is deliberately flat in its tails, so a star whose
+    prediction is badly wrong can walk a very long way in theta or xi at almost
+    no cost in deviance.  Left alone it reaches ``exp(ln f) ~ 1e11``, where the
+    deviance overflows float32 and ``inf - inf`` in the ``ln det`` term turns
+    into a NaN -- which then kills the batch mean, the gradient, and every
+    parameter in the model.
+
+    The bounds are the ones the solver already applied to distance and
+    extinction, extended to the stellar parameters and the flux offset, so that
+    every coordinate has one.
+    """
+    mean = jnp.asarray(cfg.theta_mean)
+    width = jnp.asarray(cfg.theta_scale) * cfg.theta_bound_sigmas
+    lo = jnp.concatenate(
+        [
+            mean - width,
+            jnp.asarray([DISTANCE_BOUNDS[0], EXTINCTION_BOUNDS[0], -cfg.xi_bound]),
+        ]
+    )
+    hi = jnp.concatenate(
+        [
+            mean + width,
+            jnp.asarray([DISTANCE_BOUNDS[1], EXTINCTION_BOUNDS[1], cfg.xi_bound]),
+        ]
+    )
+    return jnp.clip(u, lo, hi)
 
 
 def solve_star(gp, u, obs, cfg, bandset):

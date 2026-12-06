@@ -98,6 +98,14 @@ def _inv_softplus(y: float) -> float:
     return float(np.log(np.expm1(y)))
 
 
+#: Anything beyond this whitened ``chi^2`` is treated as this value.
+#: A residual that large means the prediction has already run away; the point of
+#: the cap is that squaring it cannot produce ``inf``, which the ``ln det``
+#: subtraction would turn into ``inf - inf = nan`` and from there into a dead
+#: run.  It is far outside any range where the answer would be usable anyway.
+CHI2_CAP = 1.0e20
+
+
 def init_calibration(
     n_band: int,
     cfg: ModelConfig,
@@ -144,8 +152,14 @@ def effective_sigma(sigma, calib: Calibration):
 # Student-t algebra
 # ---------------------------------------------------------------------------
 def student_t_deviance(chi2, d, nu):
-    """``(nu + d) ln(1 + chi^2/nu)``: the -2 ln of the t kernel."""
-    return (nu + d) * jnp.log1p(chi2 / nu)
+    """``(nu + d) ln(1 + chi^2/nu)``: the -2 ln of the t kernel.
+
+    ``chi^2`` is capped: a residual that large means the prediction has already
+    run away, and squaring it turns a large number into ``inf``, which the
+    ``ln det`` subtraction then turns into ``inf - inf = nan``.  The cap is far
+    outside any usable range and keeps a broken star from poisoning a batch.
+    """
+    return (nu + d) * jnp.log1p(jnp.minimum(chi2, CHI2_CAP) / nu)
 
 
 def student_t_weight(chi2, d, nu):
@@ -154,7 +168,7 @@ def student_t_weight(chi2, d, nu):
     Frozen at the current latent value when building the Gauss-Newton system;
     see the module docstring.
     """
-    return (nu + d) / (nu + chi2)
+    return (nu + d) / (nu + jnp.minimum(chi2, CHI2_CAP))
 
 
 def student_t_norm(nu, d):

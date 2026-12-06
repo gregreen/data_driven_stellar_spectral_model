@@ -175,7 +175,20 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
             global_loss, argnums=0, has_aux=True
         )(gp, u_batch, obs_batch, ln_r0_init)
         updates, opt_state = optimizer.update(grads, opt_state, gp)
-        gp = optax.apply_updates(gp, updates)
+        proposed = optax.apply_updates(gp, updates)
+        # A single non-finite gradient is enough to turn every parameter into a
+        # NaN, after which every subsequent loss is NaN and the run is over --
+        # there is no way back, because the optimizer state carries the NaN too.
+        # So refuse the update outright rather than trust it: one lost step is
+        # cheap, a dead run is not.
+        sane = jnp.all(
+            jnp.stack(
+                [jnp.all(jnp.isfinite(x)) for x in jax.tree_util.tree_leaves(proposed)]
+            )
+        )
+        gp = jax.tree_util.tree_map(
+            lambda new, old: jnp.where(sane, new, old), proposed, gp
+        )
         return gp, opt_state, u_batch, {**metrics, "loss": loss}
 
     @jax.jit
