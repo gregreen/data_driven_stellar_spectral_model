@@ -330,6 +330,11 @@ class ModelConfig:
     l2_dln_r: float = 1.0e-2
     sigma_zp: float = 0.02
     sigma_shape: float = 0.05
+    #: Prior width on the XP absolute calibration, in magnitudes.  Looser than the
+    #: photometric zero point (0.02 mag): the XP absolute calibration is the
+    #: weaker link, and a tight prior here would force the discrepancy into the
+    #: per-star distances instead.
+    sigma_xp_zp: float = 0.05
     sigma_parallax_zp: float = 0.02
 
     # --- bookkeeping --------------------------------------------------------

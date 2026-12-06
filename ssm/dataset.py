@@ -223,7 +223,7 @@ def load_observations(path: Path = OBSERVATIONS_PATH) -> dict:
     attrs = data.pop("__attrs__", {})
     star = data["star"]
     obs = data["obs"]
-    return {
+    out = {
         "source_id": star["source_id"],
         "ra": star["ra"],
         "dec": star["dec"],
@@ -244,3 +244,10 @@ def load_observations(path: Path = OBSERVATIONS_PATH) -> dict:
         ),
         "attrs": attrs,
     }
+    # Gaia XP, when the table carries it.  The covariance is a property of each
+    # measurement, so it arrives per star as a packed lower Cholesky factor.
+    if "xp" in data:
+        from .xp_data import load_xp
+
+        out.update(load_xp(path, len(star["source_id"])))
+    return out

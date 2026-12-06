@@ -28,7 +28,7 @@ import jax
 import jax.numpy as jnp
 
 from .model import latent_ln_f
-from .observables import parallax, photometry
+from .observables import gaia_xp, parallax, photometry
 from .observables.base import Block, Spectrum
 
 #: Hard limits on the two log coordinates, in ln(kpc) and ln(nepers of E).
@@ -70,11 +70,18 @@ def star_blocks(gp, u, obs, cfg, bandset):
     Gauss-Newton weights and ``deviance`` the ``-2 ln`` posterior contribution.
     """
     spectrum = evaluate_spectrum(gp, u, cfg, bandset.lam)
-    blocks = (
+    blocks = [
         photometry.block(spectrum, obs, bandset),
         parallax.block(spectrum, obs),
         prior_block(obs, u, cfg),
-    )
+    ]
+    # Gaia XP, when the observation table carries it.  The keys are static, so
+    # this is resolved once at trace time and costs nothing when XP is absent.
+    if "c_bp" in obs:
+        blocks[0:0] = [
+            gaia_xp.block(spectrum, obs, gaia_xp.load_projection("bp")),
+            gaia_xp.block(spectrum, obs, gaia_xp.load_projection("rp")),
+        ]
     return (
         jnp.concatenate([b.r for b in blocks]),
         jnp.concatenate([b.w for b in blocks]),

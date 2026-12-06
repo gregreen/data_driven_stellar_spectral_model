@@ -47,6 +47,16 @@ class GlobalParams:
     shape_c: jnp.ndarray   # (n_band,) quadratic filter correction
     parallax_zp: jnp.ndarray  # scalar, mas
     calib: Calibration     # (n_band,) scale, additive variance floor, nu
+    #: Per-instrument offset for the XP coefficients, in magnitudes (``bp``,
+    #: ``rp``).  The coefficient map is affine -- ``c = P f + b`` -- and ``b``
+    #: together with the absolute flux calibration is a single multiplicative
+    #: factor per instrument: ``b`` is negligible (~1e-8 of a G = 15 vector), so
+    #: this parameter is in practice the XP absolute calibration.
+    xp_zp: jnp.ndarray = None  # (2,)
+
+    def __post_init__(self):
+        if self.xp_zp is None:
+            self.xp_zp = jnp.zeros((2,), dtype=jnp.float32)
 
     # -- pytree protocol, so GlobalParams can cross a jit boundary ----------
     def tree_flatten(self):
@@ -59,6 +69,7 @@ class GlobalParams:
             self.shape_c,
             self.parallax_zp,
             self.calib,
+            self.xp_zp,
         )
         return children, None
 
@@ -104,6 +115,7 @@ def init_global(
         calib=init_calibration(
             bandset.n_band, cfg, floor=cfg.calib_floor_init
         ),
+        xp_zp=jnp.zeros((2,), dtype=jnp.float32),
     )
 
 

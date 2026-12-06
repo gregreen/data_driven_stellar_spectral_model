@@ -1,32 +1,50 @@
-"""Gaia BP/RP spectra: the linear projection observable.
+"""Gaia BP/RP spectra: an affine projection of the incident flux density.
 
 Prediction
 ----------
-Gaia's XP spectra are a linear projection of the incident flux density,
+Gaia's XP coefficients are an **affine** function of the source spectrum,
 
-    c = P f_lambda ,
+    c = P f_lambda + b ,
 
-with one projection matrix per instrument (BP, RP).  ``f_lambda`` is the model
-spectrum on the model grid, in W m^-2 nm^-1, and ``c`` the flux densities at the
-XP sample wavelengths.  Because the map is linear the whole prediction is a
-matmul against a precomputed ``(n_sample, n_wave)`` matrix -- cheap, exact, and
-independent of the network.
+one projection matrix per instrument (BP, RP).  ``f_lambda`` is the model
+spectrum on the model grid, in W m^-2 nm^-1; ``c`` is the vector of
+``basis-function amplitudes`` the archive reports -- 51 for BP and 55 for RP.
+These are *not* flux densities at sample wavelengths, and they are not
+interchangeable with a spectrum: recovering the latter from the former is an
+ill-posed inverse (regularised, it gives a spectrum good to R ~ 20-50).
 
-**The projection matrices here are placeholders.**  The real ones must fold in
-the instrument response and the basis functions, which are not published in a
-form we can read for DR4 yet (GaiaXPy still ships the DR3 matrices).
-:func:`projection_matrix` therefore builds a box-car sampler: each row averages
-the model bins falling inside one XP sample.  That is enough to develop and test
-the likelihood, and it is a one-line swap once the official matrices exist:
+The additive ``b`` is of instrumental origin.  Measured against the GaiaXPy
+simulator it is about 1e-8 of the coefficient vector of a G = 15 star, while the
+linear part is correct to ~1e-9 relative (see :mod:`ssm.xp_projection`).  It is
+therefore negligible in the likelihood and belongs in a per-instrument zero
+point rather than in the model -- calling the map linear, as an earlier version
+of this paragraph did, is precisely the approximation that hides that term.
 
-    np.save("data/gaia_xp/P_bp.npy", P_bp)   # (n_sample, n_wave)
+Because the map is affine and ``P`` is precomputed, the prediction is one matmul
+plus a constant -- cheap, exact, and independent of the network.
+
+**The real matrices are built by :mod:`ssm.xp_projection`**, which probes the
+GaiaXPy simulator with Cartesian basis vectors and writes ``P_bp.npy`` /
+``P_rp.npy`` (one column per model grid point, zeros outside 300-1200 nm).  This
+module loads those files when they are present.  :func:`projection_matrix` keeps
+a box-car fallback for the case where they have not been built yet -- that
+fallback is *not* the instrument operator and must not be used for a real fit;
+it exists so that the likelihood and the plumbing can be exercised offline.
+
+    $ ssm xp-projection        # writes data/gaia_xp/P_{bp,rp}.npy
 
 Likelihood
 ----------
-The archive publishes a per-source covariance ``C`` in sample space, so
+The archive publishes a per-source covariance ``C`` in coefficient space, and
+the full correlation matrix, which is strongly non-diagonal: the coefficients
+are not independent measurements, and treating them as such would over-weight
+directions the instrument cannot resolve.
 
-    r = L (c_obs - c_pred),  with C^-1 = L^T L,
+    r = L (c_obs - P f - zp_xp),  with C^-1 = L^T L,
     -ln L = 0.5 |r|^2  (+ the log-determinant, constant in the parameters).
+
+``zp_xp`` is the per-instrument offset that absorbs ``b`` along with the
+absolute flux calibration.
 
 :func:`residual` returns ``r`` and never re-evaluates the spectral model: it
 reads ``spectrum.ln_f`` from the shared ``Spectrum`` (see
@@ -35,8 +53,10 @@ reads ``spectrum.ln_f`` from the shared ``Spectrum`` (see
 Calibration
 -----------
 One additive offset per instrument in magnitude space (the analogue of the
-photometric zero point) will absorb the absolute calibration; it is not in the
-placeholder yet, because it belongs in ``GlobalParams`` with the training wiring.
+photometric zero point) absorbs ``b`` and the absolute calibration together.  It
+is **not** in ``GlobalParams`` yet, and neither is this module part of
+``latent.star_blocks``: XP is written but not wired into the fit.  Adding the
+offset there goes with adding the block.
 """
 
 from __future__ import annotations
@@ -52,7 +72,7 @@ from ..config import DATA_DIR
 #: 1e-16 erg s^-1 cm^-2 A^-1 (the model's internal flux unit) in W m^-2 nm^-1.
 FLUX_UNIT_W_M2_NM = 1.0e-18
 
-#: Where a real projection matrix would be dropped in.
+#: Where ``ssm.xp_projection`` writes ``P_bp.npy`` and ``P_rp.npy``.
 PROJECTION_DIR = DATA_DIR / "gaia_xp"
 
 
@@ -232,3 +252,107 @@ def observations_from_table(
     if out:
         return out
     return observations_from_coefficients(data, row)
+
+
+# ---------------------------------------------------------------------------
+# The batched likelihood block
+# ---------------------------------------------------------------------------
+#: ``XP_KINDS`` order fixes the index into ``GlobalParams.xp_zp``.
+_KIND_INDEX = {"bp": 0, "rp": 1}
+
+
+@dataclass(frozen=True)
+class Projection:
+    """The operator for one instrument, on the model grid."""
+
+    kind: str
+    matrix: np.ndarray   # (n_coeff, stop - start), linear part P
+    start: int           # first model grid point the operator covers
+    stop: int            # one past the last
+    offset: np.ndarray   # (n_coeff,), the affine constant b = S(0)
+
+    @property
+    def n_coeff(self) -> int:
+        return self.matrix.shape[0]
+
+    @property
+    def zp_index(self) -> int:
+        return _KIND_INDEX[self.kind]
+
+
+_PROJECTION_CACHE: Dict[str, Projection] = {}
+
+
+def load_projection(kind: str, path: Optional[Path] = None) -> Projection:
+    """Read ``projection.npz`` (written by :mod:`ssm.xp_projection`) once."""
+    key = f"{kind}:{path}"
+    if key in _PROJECTION_CACHE:
+        return _PROJECTION_CACHE[key]
+    source = Path(path) if path is not None else PROJECTION_DIR / "projection.npz"
+    data = np.load(source)
+    start, stop = (int(v) for v in data["model_slice"])
+    projection = Projection(
+        kind=kind,
+        matrix=np.asarray(data[f"{kind}_matrix"], dtype=np.float64),
+        start=start,
+        stop=stop,
+        offset=np.asarray(data[f"{kind}_offset"], dtype=np.float64),
+    )
+    if projection.matrix.shape[1] != projection.stop - projection.start:
+        raise ValueError(
+            f"{source}: {kind} matrix has {projection.matrix.shape[1]} columns but "
+            f"model_slice covers {projection.stop - projection.start} grid points"
+        )
+    _PROJECTION_CACHE[key] = projection
+    return projection
+
+
+def unpack_factor(packed, n_coeff: int):
+    """``(n_coeff, n_coeff)`` lower Cholesky factor from its packed triangle."""
+    import jax.numpy as jnp
+
+    rows, cols = np.tril_indices(n_coeff)
+    zeros = jnp.zeros((n_coeff, n_coeff), dtype=packed.dtype)
+    return zeros.at[jnp.asarray(rows), jnp.asarray(cols)].set(packed)
+
+
+def block(spectrum, obs, projection: Projection):
+    """Gaussian contribution of one XP instrument, in whitened coefficient space.
+
+    The measurement is ``c = P f + b`` with ``C = L L^T``; the residual is
+    ``L^-1 (c_obs - c_pred)`` so that ``|r|^2`` is the deviance.  ``L`` comes
+    from the packed per-star factor in ``obs``: the covariance is a property of
+    the measurement and is kept in full, never reduced to its diagonal.
+
+    ``ln det C = 2 sum log L_ii`` is included.  It is constant in the parameters,
+    so it changes no gradient, but it makes the reported deviance a proper
+    ``-2 ln L`` and therefore comparable across runs and against other
+    observables.
+    """
+    import jax.numpy as jnp
+    import jax.scipy.linalg as jsl
+
+    from .base import Block
+
+    kind = projection.kind
+    factor = unpack_factor(obs[f"chol_{kind}"], projection.n_coeff)
+
+    flux = jnp.exp(spectrum.ln_f) * FLUX_UNIT_W_M2_NM
+    linear = jnp.asarray(projection.matrix) @ flux[projection.start : projection.stop]
+    # One multiplicative factor per instrument carries the absolute calibration
+    # (and, formally, the affine constant); it is stored in magnitudes.
+    scale = 10.0 ** (-0.4 * spectrum.gp.xp_zp[projection.zp_index])
+    predicted = scale * linear + jnp.asarray(projection.offset)
+
+    residual = jsl.solve_triangular(
+        factor, obs[f"c_{kind}"] - predicted, lower=True
+    )
+    log_det = 2.0 * jnp.sum(jnp.log(jnp.diagonal(factor)))
+    deviance = jnp.sum(residual**2) + log_det
+
+    present = obs[f"has_xp_{kind}"]
+    return Block(
+        r=jnp.where(present, residual, 0.0),
+        w=jnp.where(present, 1.0, 0.0) * jnp.ones_like(residual),
+        deviance=jnp.where(present, deviance, 0.0),
+    )

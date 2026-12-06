@@ -57,6 +57,10 @@ OBS_KEYS = (
     "prior_chol",
 )
 
+#: Extra per-star arrays that arrive with the Gaia XP group.  Kept separate so
+#: that a table without XP trains exactly as before.
+XP_KEYS = ("c_bp", "chol_bp", "c_rp", "chol_rp", "has_xp_bp", "has_xp_rp")
+
 
 # ---------------------------------------------------------------------------
 # Loss
@@ -205,6 +209,7 @@ def regularization_terms(
             0.5 * jnp.mean((gp.zp / cfg.sigma_zp) ** 2)
             + 0.5 * jnp.mean((gp.shape_a / cfg.sigma_shape) ** 2)
             + 0.5 * jnp.mean((gp.shape_c / cfg.sigma_shape) ** 2)
+            + 0.5 * jnp.mean((gp.xp_zp / cfg.sigma_xp_zp) ** 2)
         ),
         "parallax": 0.5 * (gp.parallax_zp / cfg.sigma_parallax_zp) ** 2,
         "calibration": calibration_regularization(gp.calib, cfg),
@@ -231,6 +236,7 @@ def param_labels(gp: GlobalParams):
         shape_c="model",
         parallax_zp="model",
         calib=jax.tree_util.tree_map(lambda _: "calib", gp.calib),
+        xp_zp="model",
     )
 
 
@@ -450,7 +456,8 @@ def train(
 
     obs_all = {
         key: jnp.asarray(obs[key])
-        for key in OBS_KEYS
+        for key in (*OBS_KEYS, *XP_KEYS)
+        if key in obs
     }
 
     gp = calibrate_flux_scale(gp, u_all, obs_all, bandset, cfg)
@@ -473,7 +480,7 @@ def train(
     opt_state = make_optimizer(cfg, n_steps, gp).init(gp)
 
     def batch_obs(idx):
-        return {key: obs_all[key][idx] for key in OBS_KEYS}
+        return {key: obs_all[key][idx] for key in obs_all}
 
     history: List[Dict[str, float]] = []
     log.info(
