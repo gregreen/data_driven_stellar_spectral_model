@@ -23,8 +23,11 @@ data/training_*/
 data/filters/
 data/priors/*.h5
 data/priors/*.json
-data/observations.h5
-data/observations.json
+# Every assembled training table, whatever prior set it was built from.  These
+# are 100-200 MB and fully regenerable from the scripts; one of them once got
+# committed and blocked the push against GitHub's 100 MB file limit.
+data/observations*.h5
+data/observations*.json
 data/gaia_xp/
 data/secrets/
 models/
