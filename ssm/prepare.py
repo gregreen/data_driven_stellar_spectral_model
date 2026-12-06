@@ -211,6 +211,29 @@ def _make_overview(key: str, spec, table: Dict[str, np.ndarray], priors: Dict[st
         return None
 
 
+def _query_fingerprint(priors, spec: SurveySpec) -> str:
+    """Digest of everything that decides what a block's query returns.
+
+    Blocks are stored by block *index*, so a rebuilt priors file -- or a survey
+    that starts matching on a different id column -- would otherwise reuse
+    answers fetched for the previous sample, silently.  That is exactly what
+    happened when Gaia's ids moved from DR3 to DR4: 622 of 637 blocks were
+    reused and 2.4 % of the stars quietly vanished.
+    """
+    import hashlib
+
+    field = spec.gaia_id_field if spec.gaia_id_col else "source_id"
+    ids = np.asarray(priors.get(field, priors["source_id"]))
+    h = hashlib.sha1()
+    h.update(field.encode())
+    h.update(np.ascontiguousarray(ids).tobytes())
+    if not spec.gaia_id_col:
+        # The positional route also sends (ra, dec, radius).
+        h.update(np.ascontiguousarray(priors["ra"]).tobytes())
+        h.update(np.ascontiguousarray(priors["dec"]).tobytes())
+    return h.hexdigest()
+
+
 def prepare_survey(
     key: str,
     *,
@@ -258,6 +281,20 @@ def prepare_survey(
     # the 10.6M-star one indexes straight past the end of the array.  The sample's
     # name goes into the path for that reason.
     sample = Path(priors_path).stem
+    store_dir = INTERIM_DIR / "surveys" / sample / key
+    fingerprint = _query_fingerprint(priors, spec)
+    marker = store_dir / "_priors.txt"
+    if marker.exists() and marker.read_text().strip() != fingerprint:
+        moved = store_dir.with_name(f"{key}.stale-{int(time.time())}")
+        store_dir.rename(moved)
+        log.warning(
+            "%s: the priors or the id column changed since these blocks were "
+            "fetched; moved them to %s and refetching",
+            key,
+            moved,
+        )
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(fingerprint + "\n")
     store = BlockStore(INTERIM_DIR / "surveys" / sample, key)
     fetch = _survey_fetch(key)
     already = store.count()

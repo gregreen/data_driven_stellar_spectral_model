@@ -95,6 +95,13 @@ SPEC = SurveySpec(
         "astrometric_excess_noise",
         "visibility_periods_used",
         "ipd_frac_multi_peak",
+        # The magnitude columns are band columns, so ``select_columns`` already
+        # names them; repeating them here makes them *stored*, which is what
+        # lets ``band_masks`` be re-derived from the prepared table (the
+        # overview figure, a later re-cut).
+        "phot_g_mean_mag",
+        "phot_bp_mean_mag",
+        "phot_rp_mean_mag",
         "phot_g_mean_flux_over_error",
         "phot_bp_mean_flux_over_error",
         "phot_rp_mean_flux_over_error",
