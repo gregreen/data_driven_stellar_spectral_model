@@ -269,6 +269,7 @@ def cmd_prepare(args):
         force=args.force,
         make_plots=not args.no_plots,
         plots_only=args.plots_only,
+        workers=args.workers,
     )
 
 
@@ -281,6 +282,7 @@ def cmd_prepare_all(args):
         force=args.force,
         make_plots=not args.no_plots,
         plots_only=args.plots_only,
+        workers=args.workers,
     )
 
 
@@ -572,6 +574,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("key", choices=[s.key for s in registry.SURVEYS])
     sp.add_argument("--block-size", type=int, default=500)
     sp.add_argument("--max-blocks", type=int, default=None)
+    sp.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="blocks to query concurrently (independent archive jobs)",
+    )
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--no-plots", action="store_true", help="skip the overview figure")
     sp.add_argument(
@@ -584,6 +592,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("prepare-all", help="every registered survey")
     sp.add_argument("--block-size", type=int, default=500)
     sp.add_argument("--max-blocks", type=int, default=None)
+    sp.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="blocks to query concurrently (independent archive jobs)",
+    )
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--no-plots", action="store_true", help="skip the overview figures")
     sp.add_argument(

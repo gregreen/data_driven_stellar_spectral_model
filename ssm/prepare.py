@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List
 
@@ -211,21 +212,23 @@ def _make_overview(key: str, spec, table: Dict[str, np.ndarray], priors: Dict[st
         return None
 
 
-def _query_fingerprint(priors, spec: SurveySpec) -> str:
+def _query_fingerprint(priors, spec: SurveySpec, block_size: int) -> str:
     """Digest of everything that decides what a block's query returns.
 
     Blocks are stored by block *index*, so a rebuilt priors file -- or a survey
-    that starts matching on a different id column -- would otherwise reuse
-    answers fetched for the previous sample, silently.  That is exactly what
-    happened when Gaia's ids moved from DR3 to DR4: 622 of 637 blocks were
-    reused and 2.4 % of the stars quietly vanished.
+    that starts matching on a different id column, or one re-run with a
+    different block size -- would otherwise reuse answers fetched for the
+    previous sample, silently.  That is exactly what happened when Gaia's ids
+    moved from DR3 to DR4: 622 of 637 blocks were reused and 2.4 % of the stars
+    quietly vanished.  ``block_size`` changes which ids each index covers, so it
+    is part of the identity of a block, not a performance setting.
     """
     import hashlib
 
     field = spec.gaia_id_field if spec.gaia_id_col else "source_id"
     ids = np.asarray(priors.get(field, priors["source_id"]))
     h = hashlib.sha1()
-    h.update(field.encode())
+    h.update(f"{field}|{int(block_size)}".encode())
     h.update(np.ascontiguousarray(ids).tobytes())
     if not spec.gaia_id_col:
         # The positional route also sends (ra, dec, radius).
@@ -243,6 +246,7 @@ def prepare_survey(
     make_plots: bool = True,
     plots_only: bool = False,
     priors_path: Path = PRIORS_PATH,
+    workers: int = 1,
 ) -> Path:
     spec = registry.survey(key)
     priors = load_priors(priors_path)
@@ -282,7 +286,7 @@ def prepare_survey(
     # name goes into the path for that reason.
     sample = Path(priors_path).stem
     store_dir = INTERIM_DIR / "surveys" / sample / key
-    fingerprint = _query_fingerprint(priors, spec)
+    fingerprint = _query_fingerprint(priors, spec, block_size)
     marker = store_dir / "_priors.txt"
     if marker.exists() and marker.read_text().strip() != fingerprint:
         moved = store_dir.with_name(f"{key}.stale-{int(time.time())}")
@@ -298,26 +302,16 @@ def prepare_survey(
     store = BlockStore(INTERIM_DIR / "surveys" / sample, key)
     fetch = _survey_fetch(key)
     already = store.count()
-    if already:
+    if already and not force:
         log.info("%s: resuming with %d/%d blocks already on disk", key, already, len(blocks))
 
-    started = time.time()
-    fetched = 0
-    for i, idx in enumerate(blocks):
-        if store.done(i) and not force:
-            continue
-        if store.count() and (i % 25 == 0 or i == len(blocks) - 1):
-            finished = store.count()
-            elapsed = time.time() - started
-            rate = fetched / elapsed if elapsed > 0 else 0.0
-            remaining = (len(blocks) - finished) / rate if rate > 0 else float("inf")
-            log.info(
-                "%s: %d/%d blocks on disk, %.1f blocks/s, ~%.0f min left",
-                key, finished, len(blocks), rate, remaining / 60.0,
-            )
+    adql = gaia_id_adql(spec) if spec.gaia_id_col else positional_adql(spec)
+
+    def block_table(idx):
+        """One block's rows, by whichever route this survey uses."""
         if fetch is not None:
-            table = fetch(client, idx, priors["ra"][idx], priors["dec"][idx], spec, force=force)
-        elif spec.gaia_id_col:
+            return fetch(client, idx, priors["ra"][idx], priors["dec"][idx], spec, force=force)
+        if spec.gaia_id_col:
             if spec.gaia_id_field not in priors:
                 raise KeyError(
                     f"survey {key!r} matches on priors['{spec.gaia_id_field}'], "
@@ -325,28 +319,54 @@ def prepare_survey(
                 )
             ids = np.asarray(priors[spec.gaia_id_field], dtype=np.int64)[idx]
             ids = ids[ids > 0]
-            adql = gaia_id_adql(spec)
             if len(ids) == 0:
-                table = Table()
-            else:
-                table = client.query(
-                    adql,
-                    uploads={"ids": Table({"source_id": ids})},
-                    force=force,
-                )
-        else:
-            upload = position_upload(
-                idx,
-                priors["ra"][idx],
-                priors["dec"][idx],
-                spec.max_separation_arcsec / 3600.0,
+                return Table()
+            # The join cannot return more rows than we uploaded, so ask for
+            # exactly that many.  Leaving MAXREC to the service means the
+            # service's own default (commonly 2000) decides, and a block larger
+            # than it comes back short with no error -- indistinguishable from
+            # stars that are genuinely absent.
+            return client.query(
+                adql,
+                uploads={"ids": Table({"source_id": ids})},
+                maxrec=len(ids),
+                force=force,
             )
-            adql = positional_adql(spec)
-            table = client.query(adql, uploads={"priors": upload}, force=force)
-        store.write(i, _plain(table) if len(table) else {}, n_stars=len(idx))
-        fetched += 1
-        if fetched % 50 == 0:
-            log.info("%s block %d/%d (%d stars, %d rows)", key, i + 1, len(blocks), len(idx), len(table))
+        upload = position_upload(
+            idx,
+            priors["ra"][idx],
+            priors["dec"][idx],
+            spec.max_separation_arcsec / 3600.0,
+        )
+        return client.query(adql, uploads={"priors": upload}, force=force)
+
+    pending = [i for i in range(len(blocks)) if force or not store.done(i)]
+    started = time.time()
+    state = {"done": 0}
+
+    def keep(i: int, table) -> None:
+        store.write(i, _plain(table) if len(table) else {}, n_stars=len(blocks[i]))
+        state["done"] += 1
+        if state["done"] % 25 == 0 or state["done"] == len(pending):
+            elapsed = time.time() - started
+            rate = state["done"] / elapsed if elapsed > 0 else 0.0
+            left = (len(pending) - state["done"]) / rate if rate > 0 else float("inf")
+            log.info(
+                "%s: %d/%d new blocks done, %.2f blocks/s, ~%.1f min left",
+                key, state["done"], len(pending), rate, left / 60.0,
+            )
+
+    if workers > 1 and len(pending) > 1:
+        # The blocks are independent queries and the archive runs UWS jobs in
+        # parallel, so a handful of large blocks take one block's wall time
+        # rather than one block's wall time each.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(block_table, blocks[i]): i for i in pending}
+            for future in as_completed(futures):
+                keep(futures[future], future.result())
+    else:
+        for i in pending:
+            keep(i, block_table(blocks[i]))
 
     raw = store.stack()
     n_downloaded = len(next(iter(raw.values()))) if raw else 0
@@ -380,6 +400,18 @@ def prepare_survey(
         & np.isfinite(sep)
         & (sep <= spec.max_separation_arcsec)
         & np.asarray(spec_cuts(key)(raw, spec), dtype=bool)
+    )
+
+    # State the match rate against the sample, not just the row count.  A survey
+    # that quietly reaches 97 % of the stars looks fine in a row count; the same
+    # number next to the sample size is a question worth answering.
+    n_matched = int(np.unique(star_index[keep]).size)
+    log.info(
+        "%s: %d of %d stars have a usable match (%.1f%%)",
+        key,
+        n_matched,
+        n_star,
+        100.0 * n_matched / max(n_star, 1),
     )
 
     # one row per star: the nearest match
@@ -533,6 +565,7 @@ def prepare_all(
     force: bool = False,
     make_plots: bool = True,
     plots_only: bool = False,
+    workers: int = 1,
 ):
     out = {}
     for spec in registry.SURVEYS:
@@ -544,6 +577,7 @@ def prepare_all(
                 force=force,
                 make_plots=make_plots,
                 plots_only=plots_only,
+                workers=workers,
             )
         except Exception as exc:  # noqa: BLE001 - one bad survey must not stop the rest
             log.error("survey %s failed: %s", spec.key, exc)
