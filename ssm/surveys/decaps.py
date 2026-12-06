@@ -39,14 +39,25 @@ TAP_URL = "https://datalab.noirlab.edu/tap"
 #: Filter name -> the suffix of DECaPS' per-band columns.
 _BANDS = ("g", "r", "i", "z", "Y")
 
+#: Largest acceptable magnitude error, in mag (arXiv:2503.02657).
+MAX_MAGERR = 0.1
+#: Flux S/N equivalent to :data:`MAX_MAGERR`: 1.0857 / 0.1.
+MIN_SNR = 1.0857 / MAX_MAGERR
+#: Least acceptable PSF-weighted flux fraction from the object itself.
+MIN_FRACFLUX = 0.75
+
 
 def _band(name: str) -> BandSpec:
+    k = name.lower()
     return BandSpec(
         name,
         f"CTIO/DECam.{name}",
         nanomaggie=True,
-        flux_col=f"mean_{name.lower()}",
-        flux_err_col=f"err_{name.lower()}",
+        # CloudCovErr-"corrected" crowdsource fluxes, which model the full
+        # background covariance and so need better error estimates where the
+        # background is structured.  The plain ``mean_*`` fluxes are not used.
+        flux_col=f"mean_cflux_{k}",
+        flux_err_col=f"err_cflux_{k}",
         flux_scale=1e9,  # maggies -> nanomaggies
     )
 
@@ -74,33 +85,48 @@ SPEC = SurveySpec(
         "fracflux_avg_i",
         "fracflux_avg_z",
         "fracflux_avg_y",
-        "nmag_ok_g",
-        "nmag_ok_r",
-        "nmag_ok_i",
-        "nmag_ok_z",
-        "nmag_ok_y",
+        "nmag_cflux_ok_g",
+        "nmag_cflux_ok_r",
+        "nmag_cflux_ok_i",
+        "nmag_cflux_ok_z",
+        "nmag_cflux_ok_y",
     ),
     reference="Saydjari et al. 2023, ApJS 264, 28",
     notes=(
-        "DECam grizY mean fluxes in maggies (x1e9 -> nanomaggies), so the "
-        "likelihood is Gaussian in flux and faint negative detections count."
+        "CloudCovErr-corrected DECam grizY mean fluxes in maggies "
+        "(x1e9 -> nanomaggies), so the likelihood is Gaussian in flux and faint "
+        "negative detections count.  Cuts follow arXiv:2503.02657."
     ),
 )
 
 
 def band_masks(raw, spec=SPEC) -> Dict[str, np.ndarray]:
-    """Per-band quality: usable detections and an unblended PSF.
+    """Per-band quality, following arXiv:2503.02657.
 
-    ``fracflux_avg_*`` is the fraction of the PSF flux that the object itself
-    contributes; below 0.5 the measurement is mostly a neighbour's wings, which
-    is the failure mode that matters in the Galactic plane.
+    A band is kept when the object has an "OK" detection in at least one epoch
+    (``nmag_cflux_ok > 0``), its error is below 0.1 mag, and ``fracflux > 0.75``
+    -- i.e. at least 75% of the PSF-weighted flux at the star's position comes
+    from the star rather than from its neighbours.
+
+    The detection count is deliberately **not** cut hard: much of DECaPS was
+    observed only once per band, so requiring several epochs would throw away
+    most of the survey.  ``nmag_cflux_ok > 0`` is the paper's one-epoch rule.
     """
     masks: Dict[str, np.ndarray] = {}
     for band in spec.bands:
         k = band.name.lower()
+        flux = np.asarray(raw[f"mean_cflux_{k}"], dtype=float)
+        err = np.asarray(raw[f"err_cflux_{k}"], dtype=float)
         fracflux = np.asarray(raw[f"fracflux_avg_{k}"], dtype=float)
-        n_ok = np.asarray(raw[f"nmag_ok_{k}"], dtype=float)
-        masks[band.name] = (fracflux > 0.5) & (n_ok > 0)
+        n_ok = np.asarray(raw[f"nmag_cflux_ok_{k}"], dtype=float)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            snr = flux / err
+        masks[band.name] = (
+            (n_ok > 0)
+            & (fracflux > MIN_FRACFLUX)
+            & np.isfinite(snr)
+            & (snr > MIN_SNR)
+        )
     return masks
 
 

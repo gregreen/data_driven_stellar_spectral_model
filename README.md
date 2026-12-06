@@ -86,7 +86,7 @@ ssm/
   surveys/
     base.py        SurveySpec / BandSpec + the AB conversion helpers
     sdss.py        SDSS DR16 ugriz (GAVO TAP)
-    panstarrs.py   Pan-STARRS1 grizy (GAVO gps1.main)
+    panstarrs.py   Pan-STARRS1 DR2 grizy (MAST Catalogs API)
     twomass.py     2MASS JHKs (IRSA TAP)
     unwise.py      unWISE W1/W2 (IRSA TAP)
     jplus.py       J-PLUS DR4 twelve bands (CEFCA TAP)
@@ -123,7 +123,11 @@ data/
   observations.h5                the joint training table
 models/<run>/                    config.json, params.npz, latents.npz, history
 notes/                           derivations and design notes
+  data_sources_and_cuts.md       every survey's quality cuts, and the evidence
+  gaia_dr4_migration.md          why Gaia moved from DR3 to a DR4 survey module
+  vvv_zk2019_transition.md       plan for switching VVV to Z&K (2019) PSF photometry
 PLAN.md                          the build plan and current status
+TODO.md                          open ends, and what is blocking them
 ```
 
 Two orders are **frozen** because they are baked into on-disk files and trained
@@ -370,6 +374,12 @@ See *Training* below.
 
 ## The survey contract
 
+What each survey is, which service serves it, and exactly which flags cut it --
+with the measurements behind each choice -- is in
+[`notes/data_sources_and_cuts.md`](notes/data_sources_and_cuts.md).  Read that
+document before changing a `cuts` or `band_masks` function.  Unfinished work and
+the services it is waiting on are tracked in [`TODO.md`](TODO.md).
+
 A new survey is one module in `ssm/surveys/` plus one line in
 `ssm/registry.py`.  The module declares a `SurveySpec` and, optionally, `cuts`,
 `band_masks` and `band_values`:
@@ -440,9 +450,9 @@ failed the quality mask, since such a row carries no information.
 
 Zero and negative fluxes are not a reason to discard a source.  Near the
 detection limit, fluxes scatter around zero, and a value of $-0.8 \pm 1.2$ nJy is
-a legitimate constraint on the spectrum.  Quality flags (`qf`, `ph_qual`,
-`fracflux`, the reported uncertainty) are what separate a real, if faint,
-measurement from a broken one; the sign of the flux never is.
+a legitimate constraint on the spectrum.  Quality flags (`ph_qual`,
+`flags_unwise`, `fracflux`, the reported uncertainty) are what separate a real,
+if faint, measurement from a broken one; the sign of the flux never is.
 
 ## The observable contract
 

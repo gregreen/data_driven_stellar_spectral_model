@@ -35,28 +35,40 @@ SPEC = SurveySpec(
     ra_col="ra",
     dec_col="dec",
     max_separation_arcsec=1.0,
-    extra_columns=("ph_qual", "j_snr", "h_snr", "k_snr"),
+    extra_columns=("ph_qual", "gal_contam"),
     reference="Skrutskie et al. 2006, AJ 131, 1163",
     notes=(
         "Vega -> AB offsets from Blanton & Roweis (2007), as in Zhang+2023.  "
-        "Quality flags are applied per band, not per row."
+        "High-reliability subset (ph_qual A/B/C, not a known extended source), "
+        "judged per band."
     ),
 )
 
-#: 2MASS ``ph_qual`` letters we do not accept: U and X are upper limits or
-#: non-detections, E and F flag confusion or a failed profile fit, Z marks a
-#: (near-)saturated measurement whose photometric zero point is unreliable.
-_BAD_QUALITY = frozenset("U X E F Z".split())
+#: 2MASS ``ph_qual`` letters we accept.  The survey's "high-reliability"
+#: catalog is A/B/C, i.e. S/N >= 5; ``D`` means "S/N >= 3 *or* confused", and
+#: ``U``/``X`` are upper limits and non-detections, ``E``/``F`` a poor or
+#: contaminated measurement, ``Z`` an unusable one.  Green et al. (2021,
+#: arXiv:2006.16258, sec. 3.2) make the same restriction.
+_GOOD_QUALITY = frozenset("ABC")
 
-#: Signal-to-noise column of each band, in ``SPEC.bands`` order.
-_SNR_COL = {"J": "j_snr", "H": "h_snr", "Ks": "k_snr"}
+
+def cuts(raw, spec=SPEC) -> np.ndarray:
+    """Row-level: 2MASS must not report the source as an extended object.
+
+    ``gal_contam`` is set when the point source falls inside the boundary of an
+    extended source, so its photometry is likely contaminated by structured
+    emission.  Green et al. (2021) remove such sources outright.
+    """
+    gal_contam = np.asarray(raw["gal_contam"], dtype=float)
+    return np.isfinite(gal_contam) & (gal_contam == 0.0)
 
 
 def band_masks(raw, spec=SPEC) -> Dict[str, np.ndarray]:
-    """Per-band quality from ``ph_qual`` and the survey S/N limit.
+    """Per-band quality from ``ph_qual``.
 
     ``ph_qual`` holds one letter per band in JHK order, so it has to be indexed
-    by band rather than tested as a whole.
+    by band rather than tested as a whole.  The S/N limit is carried by the
+    letter itself (A > 10, B > 7, C > 5), so no separate cut is needed.
     """
     ph_qual = np.asarray(raw["ph_qual"])
     if ph_qual.dtype.kind == "S":
@@ -64,9 +76,7 @@ def band_masks(raw, spec=SPEC) -> Dict[str, np.ndarray]:
     masks: Dict[str, np.ndarray] = {}
     for i, band in enumerate(spec.bands):
         letter = np.array([q[i] if len(q) > i else "U" for q in ph_qual])
-        good_flag = ~np.isin(letter, list(_BAD_QUALITY))
-        snr = np.asarray(raw[_SNR_COL[band.name]], dtype=float)
-        masks[band.name] = good_flag & (snr > 3.0)
+        masks[band.name] = np.isin(letter, list(_GOOD_QUALITY))
     return masks
 
 

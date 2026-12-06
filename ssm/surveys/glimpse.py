@@ -27,10 +27,10 @@ error is inflated by the Birge ratio when the catalogues disagree; a band
 measured in only one catalogue passes through unchanged.
 
 Every catalogue reports the IRAC bands in Vega magnitudes, with the 1-sigma
-magnitude error (``d3_6m`` ...), the signal-to-noise ratio (``sn_3_6`` ...) and
-the number of detections (``m3_6`` ...).  We keep bands with S/N >= 5 and at
-least two detections; the per-band SQF bitmask is documented only by reference,
-so it is not decoded here.
+magnitude error (``d3_6m`` ...) and the signal-to-noise ratio (``sn_3_6`` ...).
+Per band we require S/N >= 5 and nothing else: see the note on ``MIN_SNR`` for
+why no detection-count cut is applied.  The per-band SQF bitmask is documented
+only by reference, so it is not decoded here.
 
 Like VVV, this survey only overlaps the Galactic-plane part of the training
 sample, so stars outside the footprint are skipped without a query.
@@ -65,8 +65,18 @@ _AB_OFFSET = {"3.6": 2.79, "4.5": 3.26}
 #: Total footprint: |b| < 2 deg over the whole plane.
 FOOTPRINT = dict(b_max=2.0)
 
+#: Minimum signal-to-noise of a band's catalogue magnitude.  ``sn_*`` is
+#: measured on the coadd, so it is not very discriminating: in ``glimpse360c``
+#: the median 3.6 um S/N is 14.9 at 15-16 mag and still 10.3 at 16-17 mag.
 MIN_SNR = 5.0
-MIN_DETECTIONS = 2
+
+#: There is deliberately **no** cut on the number of detections (``m``).  On
+#: 20,000 ``glimpse360c`` rows ``ndet >= 1`` holds for 100% of sources at every
+#: magnitude, so a cut at two is inert and a cut at three would only discard
+#: 11% (3.6 um) / 17% (4.5 um) of real measurements.  Faint sources are
+#: confirmed instead by the requirement that the final sample be detected in
+#: several independent surveys, so a marginal single-survey detection is not a
+#: concern here and the ``m`` columns are not even queried.
 
 
 def _band(name: str) -> BandSpec:
@@ -87,16 +97,14 @@ SPEC = SurveySpec(
     tap_table="glimpse360c",
     bands=tuple(_band(name) for name in _SUFFIX),
     max_separation_arcsec=1.0,
-    extra_columns=tuple(
-        f"{prefix}{s}"
-        for s in _SUFFIX.values()
-        for prefix in ("sn_", "m")
-    ),
+    # Only the signal-to-noise columns: there is no detection-count cut (see
+    # the note above), so ``m`` is not fetched.
+    extra_columns=tuple(f"sn_{s}" for s in _SUFFIX.values()),
     reference="Churchwell et al. 2009, PASP 121, 213; GLIMPSE360/3D/Deep at IRSA",
     notes=(
         "IRAC 3.6 and 4.5 um, merged across glimpse360c, glimpse3d_v1cat_tbl "
         "and deepglimpsec: the measurements are combined with an "
-        "inverse-variance weighted mean.  Vega mags."
+        "inverse-variance weighted mean.  Vega mags.  Per-band cut is S/N only."
     ),
 )
 
@@ -112,7 +120,6 @@ def _select(band_names) -> str:
             f"t.mag{s} AS mag{s}",
             f"t.d{s}m AS d{s}m",
             f"t.sn_{s} AS sn_{s}",
-            f"t.m{s} AS m{s}",
         ]
     return ", ".join(cols)
 
@@ -167,7 +174,6 @@ def _merge(tables: List[Table], star_index, ra, dec, band_names) -> Table:
     swmm = {b: np.zeros(n) for b in band_names}
     count = {b: np.zeros(n, dtype=np.int64) for b in band_names}
     snr = {b: np.full(n, np.nan) for b in band_names}
-    ndet = {b: np.full(n, np.nan) for b in band_names}
     sep = np.full(n, np.inf)
     out_ra = np.full(n, np.nan)
     out_dec = np.full(n, np.nan)
@@ -194,14 +200,7 @@ def _merge(tables: List[Table], star_index, ra, dec, band_names) -> Table:
             v = np.asarray(table[f"mag{sfx}"], dtype=float)
             e = np.asarray(table[f"d{sfx}m"], dtype=float)
             sn = np.asarray(table[f"sn_{sfx}"], dtype=float)
-            nd = np.asarray(table[f"m{sfx}"], dtype=float)
-            ok = (
-                np.isfinite(v)
-                & np.isfinite(e)
-                & (e > 0)
-                & (sn >= MIN_SNR)
-                & (nd >= MIN_DETECTIONS)
-            )
+            ok = np.isfinite(v) & np.isfinite(e) & (e > 0) & (sn >= MIN_SNR)
             if not ok.any():
                 continue
             i = rows[ok]
@@ -212,7 +211,6 @@ def _merge(tables: List[Table], star_index, ra, dec, band_names) -> Table:
             np.add.at(swmm[band], i, w * v * v)
             np.add.at(count[band], i, 1)
             np.fmax.at(snr[band], i, sn[ok])
-            np.fmax.at(ndet[band], i, nd[ok])
 
     value = {}
     error = {}
@@ -241,7 +239,6 @@ def _merge(tables: List[Table], star_index, ra, dec, band_names) -> Table:
         cols[f"mag{sfx}"] = value[band]
         cols[f"d{sfx}m"] = error[band]
         cols[f"sn_{sfx}"] = snr[band]
-        cols[f"m{sfx}"] = ndet[band]
     return Table(cols)
 
 
@@ -272,12 +269,16 @@ def fetch(client, star_index, ra, dec, spec=SPEC, *, force: bool = False) -> Tab
 
 
 def band_masks(raw, spec=SPEC) -> Dict[str, np.ndarray]:
+    """Per-band quality: the catalogue's own signal-to-noise ratio.
+
+    ``sn_*`` is the coadd signal-to-noise.  There is no detection-count cut --
+    see the note on ``MIN_SNR`` -- so this is the only per-band criterion.
+    """
     masks: Dict[str, np.ndarray] = {}
     for band in spec.bands:
         s = _SUFFIX[band.name]
         sn = np.asarray(raw[f"sn_{s}"], dtype=float)
-        nd = np.asarray(raw[f"m{s}"], dtype=float)
-        masks[band.name] = (sn >= MIN_SNR) & (nd >= MIN_DETECTIONS)
+        masks[band.name] = sn >= MIN_SNR
     return masks
 
 

@@ -4,6 +4,10 @@ Everything below was verified from this machine in December 2026.  The Gaia
 Science Archive was down for the DR4 release, so GAVO is the default Gaia
 provider.
 
+**The quality cuts each survey is subjected to are documented separately, with
+the evidence behind them, in [`data_sources_and_cuts.md`](data_sources_and_cuts.md).**
+This file is only about reaching the services.
+
 ## Gaia
 
 | purpose | service | table | notes |
@@ -31,13 +35,20 @@ provider.
 
 ## Pan-STARRS1
 
-* `https://dc.g-vo.org/tap`, table `gps1.main` (Gaia x PS1 value-added table).
-* Spatially indexed on `(ra, dec)` (Gaia positions), **not** on
-  `(ra_ps1, dec_ps1)`; joining on the latter times out.  `d_ps1` carries the
-  PS1-Gaia offset and is cut client-side.
-* No Gaia id column, so the positional upload path is used.
-* There is no reachable PS1 DR2 TAP service; when one appears (MAST), swapping
-  it in means changing only `SPEC`.
+* Official PS1 DR2 from MAST, table `dbo.MeanObjectView` (mean PSF magnitudes),
+  reachable at the Catalogs API `catalogs.mast.stsci.edu` and, for TAP, at
+  `https://mast.stsci.edu/vo-tap/api/v0.1/ps1dr2`.
+* MAST's PS1 **TAP** endpoint does not accept `TAP_UPLOAD` tables ("Unknown
+  table TAP_UPLOAD.<name>"), caps a cone at 0.25 deg, and its sync path is a
+  GET, so long queries fail with "414 Request-URI Too Large".
+* Positions therefore go up through the Catalogs **crossmatch upload**
+  endpoint (`/panstarrs/dr2/mean/crossmatch/upload.csv`, form fields `file`,
+  `resolve`, `radius`, `header`, `columns`).  It was returning HTTP 500 in
+  December 2026, so `panstarrs.fetch` falls back to one cached cone per star.
+* **Numeric nulls are `-999`, not NaN.**
+* The table carries no Gaia id, so the positional path is used.
+* GAVO's `gps1.main` (the previous source) is a blind Gaia x PS1 crossmatch with
+  **no quality columns**, which is why it was dropped.
 
 ## 2MASS
 
@@ -46,16 +57,21 @@ provider.
   J+0.91, H+1.39, Ks+1.85.
 * `ph_qual` is a 3-character string (`'AAB'`), one letter per band in JHK
   order, so it is indexed per band in `surveys/twomass.py:band_masks`; a J
-  detection with an H upper limit keeps J.
-* `j_snr`, `h_snr`, `k_snr` exist and are applied per band (> 3).
+  detection with an H upper limit keeps J.  Only A/B/C are accepted (see the
+  cuts document); the letters already encode the S/N, so `*_snr` is no longer
+  queried.
 
 ## unWISE
 
 * `https://irsa.ipac.caltech.edu/TAP`, table `unwise_2019`
   (Schlafly, Meisner & Green 2019).
-* **Not AllWISE.**  Fluxes are nanomaggies (AB), and they stay in flux space:
-  the likelihood for W1/W2 is Gaussian in flux, so non-detections (flux <= 0)
+* **Not AllWISE.**  Fluxes are **Vega** nanomaggies, rescaled to AB on the way
+  in (2.699 mag for W1, 3.339 mag for W2), and they stay in flux space: the
+  likelihood for W1/W2 is Gaussian in flux, so non-detections (flux <= 0)
   remain valid measurements.
+* `flags_unwise_1/2`, `fracflux_1/2`, `rchi2_1/2` and `nm_1/2` exist and carry
+  the cuts.  `qf` is a continuous pixel fraction, not a flag: do not test it
+  for equality.
 * `primary` is a reserved word in IRSA's ADQL parser: selecting
   `t.primary AS primary` fails with `Invalid or unsupported ADQL query string`.
   The `qf_*`, `nm_*` and `fracflux_*` flags are used instead, per band, in

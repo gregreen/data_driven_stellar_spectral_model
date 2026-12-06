@@ -20,6 +20,19 @@ VVV reports Vega magnitudes; the AB-Vega offsets used here are the 2MASS ones,
 since VISTA's JHKs filters were designed to match 2MASS.  Any residual is
 absorbed by the per-band zero point the model learns.
 
+**Saturated stars are the dominant defect.**  Comparing VVV to 2MASS for the
+same stars, the VVV magnitudes are systematically *too faint* at the bright
+end, by an amount that grows with brightness (+0.4 mag in J at J=11.5, +1.2 mag
+at J=10.25) while the quoted errors stay at 2-5 mmag.  The colours are wrong in
+the direction expected from a truncated (saturated) profile, and the
+catalogue's `ppErrBits` do **not** mark it: the incidence of every bit is flat
+with magnitude (see ``scripts/vvv_cc_analysis.py``).  Half of the stars in a
+Gaia-XP-selected sample sit in this regime, so an unbounded VVV band is worse
+than no VVV band: it carries 2 mmag errors and errors of 0.5 mag in value.
+The per-band :data:`BRIGHT_LIMIT` values are the magnitudes at which the median
+VVV-2MASS offset falls below ~0.05 mag, i.e. the saturation turnoff measured
+from the data rather than assumed.
+
 Only the survey footprint is queried: stars outside the (RA, Dec, b) box are
 skipped without a request, which keeps a mostly-extragalactic training sample
 from generating hundreds of empty queries.
@@ -54,6 +67,20 @@ FOOTPRINT = dict(ra_min=173.5, ra_max=282.5, dec_min=-65.5, dec_max=-17.0, b_max
 #: difference and narrow enough that the answer is never truncated.
 CONE_ARCMIN = 0.1
 MAX_ROWS = 50
+
+#: Faintest usable magnitude per band: a measurement must be *fainter* than this
+#: (``mag > BRIGHT_LIMIT``).  Above these limits the stars are saturated in the
+#: VVV stacks and the aperture magnitudes come out up to 2 mag too faint, while
+#: the pipeline still quotes millimagnitude errors.  Measured by comparing VVV
+#: with 2MASS for the same stars as a function of magnitude; the value is where
+#: the median offset drops below ~0.05 mag.
+BRIGHT_LIMIT = {"J": 12.0, "H": 13.0, "Ks": 12.5}
+
+#: Largest acceptable magnitude error.  Adopted for the same reason as Zucker
+#: et al. cut at 0.05 mag for VVV/2MASS/unWISE -- those uncertainties are
+#: underestimated in crowded fields -- but relaxed to 0.15 mag, as elsewhere in
+#: this project, so that faint-but-usable stars are not thrown away.
+MAX_MAGERR = 0.15
 
 #: VizieR column -> local column.  ``PriOrSec`` is not selectable through the
 #: ASU endpoint (it silently empties the answer); ``Prim`` marks the primary
@@ -214,11 +241,28 @@ def _stack_tables(tables) -> Table:
 
 
 def band_masks(raw, spec=SPEC) -> Dict[str, np.ndarray]:
-    """Per-band quality: the source must be stellar, primary and detected."""
+    """Per-band quality: unsaturated, precise, stellar and primary.
+
+    ``pstar``/``prim`` are object-level (one value per row), so they are the
+    same for every band; the brightness and error tests are per band, because
+    a star can be saturated in Ks and fine in J.
+    """
     pstar = np.asarray(raw["pstar"], dtype=float)
     prim = np.asarray(raw["prim"], dtype=float)
-    good = (pstar > 0.5) & (prim == 1.0)
-    return {band.name: good for band in spec.bands}
+    star = (pstar > 0.5) & (prim == 1.0)
+
+    masks: Dict[str, np.ndarray] = {}
+    for band in spec.bands:
+        mag = np.asarray(raw[band.mag_col], dtype=float)
+        err = np.asarray(raw[band.err_col], dtype=float)
+        masks[band.name] = (
+            star
+            & np.isfinite(mag)
+            & np.isfinite(err)
+            & (mag > BRIGHT_LIMIT[band.name])
+            & (err < MAX_MAGERR)
+        )
+    return masks
 
 
 def band_values(raw, spec=SPEC):

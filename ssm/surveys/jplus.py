@@ -93,6 +93,19 @@ SPEC = SurveySpec(
 )
 
 
+def cuts(raw, spec=SPEC):
+    """Row-level: keep point sources.
+
+    ``class_star`` is a single SExtractor/MuMax star-galaxy score per object
+    (not per band), so it cannot discriminate between bands and belongs here.
+    The threshold matches the ``pstar > 0.5`` cut used for VVV; the training set
+    is already matched to Gaia stars, so this is a safety net rather than the
+    main star-galaxy separation.
+    """
+    class_star = np.asarray(raw["class_star"], dtype=float)
+    return np.isfinite(class_star) & (class_star > 0.5)
+
+
 def band_masks(raw, spec=SPEC) -> Dict[str, np.ndarray]:
     """Per-band SExtractor and mask flags, judged band by band."""
     flags = np.asarray(raw["flags"], dtype=float)
