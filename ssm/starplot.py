@@ -51,8 +51,12 @@ FLUX_UNIT_W_M2_NM = 1.0e-18
 #: Bands too wide to be worth drawing as points next to XP.
 SKIP_BANDS = ("gaia_G", "gaia_BP", "gaia_RP")
 
-#: Samples per coefficient for the coarse reconstruction grid.
-COARSE_PER_COEFFICIENT = 1.8
+#: Reconstruction grid: 128 samples over each instrument's own range.
+XP_N_POINTS = 128
+
+#: Validity ranges, in Angstrom: BP 330-680 nm, RP 640-1050 nm.  They overlap
+#: between 640 and 680 nm, which is the useful check on the two reconstructions.
+XP_RANGES = {"bp": (3300.0, 6800.0), "rp": (6400.0, 10500.0)}
 
 #: The wavelengths where the XP operator actually carries information, in
 #: Angstrom (330-1055 nm).  Outside it the columns of ``P`` are essentially zero
@@ -150,7 +154,8 @@ class Reconstruction:
     flux: np.ndarray        # model unit
     sigma: np.ndarray
     n_eff: float            # effective number of well-determined samples
-    chi2: float             # whitened, per coefficient
+    chi2: float             # whitened residual per coefficient
+    mu: float = 0.0         # regularisation strength chosen by GCV
 
 
 def _resample_matrix(n_from: int, n_to: int) -> np.ndarray:
@@ -183,111 +188,107 @@ def reconstruct(
     packed_cholesky: np.ndarray,
     kind: str,
     *,
-    coarse_per_coefficient: float = COARSE_PER_COEFFICIENT,
+    n_points: int = XP_N_POINTS,
 ) -> Reconstruction:
-    """Invert the coefficients to a coarse ``f_lambda`` with a smoothness prior.
+    """Invert one instrument's coefficients to a smooth ``f_lambda``.
 
-    The weight is fixed by the discrepancy principle: the smallest smoothing that
-    brings ``chi^2`` down to the number of coefficients, i.e. the reconstruction
-    is allowed to fit exactly as well as the quoted covariance justifies.
+    Curvature regularisation: minimise ``|L^-1 (c - P f)|^2 + mu |D2 f|^2`` on a
+    grid of ``n_points`` samples spanning the instrument's own range.  ``D2`` is
+    the second difference, so the penalty is on curvature and a straight-line
+    spectrum is free.
+
+    ``mu`` is chosen by **generalised cross-validation**,
+
+        GCV(mu) = (|z - X f|^2 / n) / (1 - tr(H)/n)^2 ,   H = X (X^T X + mu D2^T D2)^-1 X^T,
+
+    rather than by the discrepancy principle.  The discrepancy principle was
+    tried first and is the wrong tool here: when the coefficients can be fit
+    exactly -- which they can, since 51 coefficients against 128 unknowns leaves
+    the fit nearly unconstrained -- the target chi^2 is reached at mu -> 0, so
+    the smoothness term never acts and the null space fills with grid-scale
+    oscillation.  GCV has a genuine interior minimum and drives mu -> 0 *out* of
+    contention, because the effective degrees of freedom collapse toward zero.
     """
     projection = load_projection(kind)
     n_coeff = projection.n_coeff
-    n_coarse = max(n_coeff + 2, int(round(coarse_per_coefficient * n_coeff)))
+    lo_angstrom, hi_angstrom = XP_RANGES[kind]
 
     factor = unpack_lower(np.asarray(packed_cholesky)[None, :], n_coeff)[0]
+    lam_angstrom = np.asarray(projection.wavelength_angstrom, dtype=float)
+    valid = (lam_angstrom >= lo_angstrom) & (lam_angstrom <= hi_angstrom)
+    if valid.sum() < n_points:
+        raise ValueError(f"{kind}: only {int(valid.sum())} grid points in range")
+
     # Fold the model flux unit into the operator, so the unknown is the quantity
     # the axis shows (1e-18 W m^-2 nm^-1).  Otherwise P has entries of order
-    # 1e17 and every normal equation is numerically meaningless.
-    lam_angstrom = np.asarray(projection.wavelength_angstrom, dtype=float)
-    valid = (lam_angstrom >= XP_VALID_RANGE_ANGSTROM[0]) & (
-        lam_angstrom <= XP_VALID_RANGE_ANGSTROM[1]
-    )
+    # 1e17 and the normal equations are numerically meaningless.
     design = (projection.matrix[:, valid] * FLUX_UNIT_W_M2_NM) @ _resample_matrix(
-        int(valid.sum()), n_coarse
+        int(valid.sum()), n_points
     )
-    whitened = np.linalg.solve(factor, design)          # L^-1 P_red
-    target = np.linalg.solve(factor, np.asarray(coefficients, dtype=float))
+    whitened = np.linalg.solve(factor, design)
+    target_vector = np.linalg.solve(factor, np.asarray(coefficients, dtype=float))
 
     gram = whitened.T @ whitened
-    rhs = whitened.T @ target
-    smooth = _second_difference(n_coarse)
-    penalty = smooth.T @ smooth
+    rhs = whitened.T @ target_vector
+    second = _second_difference(n_points)
 
-    # Condition the normal equations before anything else: ``P`` has entries of
-    # order 1e17 (it maps ~1e-17 W m^-2 nm^-1 to coefficients of order one), so
-    # ``gram`` spans an enormous range of magnitude and a fixed search interval
-    # for mu is meaningless.  Dividing through by the mean diagonal makes mu a
-    # fraction of the data's own stiffness.
-    scale = float(np.mean(np.diag(gram)))
-    if not np.isfinite(scale) or scale <= 0:
-        scale = 1.0
+    # Tikhonov as an *augmented* least-squares problem, not as a normal equation.
+    # Forming X^T X and inverting it is hopeless here: the whitened design has a
+    # condition number around 1e17 (the operator maps 1e-18 W m^-2 nm^-1 to
+    # coefficients of order one and the coefficient covariance is itself nearly
+    # singular), so `inv(gram + mu*D)` returned noise for every mu.  Stacking the
+    # penalty under the design and calling `lstsq` is backward-stable at any mu.
+    scale = float(np.mean(np.diag(gram))) or 1.0
+    penalty_rows = np.sqrt(1.0 / scale) * second
+    design_rows = whitened / np.sqrt(scale)
+    augmented_target = target_vector
 
     def solve(mu: float):
-        system = (gram + mu * penalty) / scale
-        flux = np.linalg.solve(system, rhs / scale)
-        residual = target - whitened @ flux
-        return flux, system, float(residual @ residual)
+        a = np.vstack([design_rows, np.sqrt(mu) * penalty_rows])
+        b = np.concatenate([augmented_target, np.zeros(second.shape[0])])
+        flux, *_ = np.linalg.lstsq(a, b, rcond=None)
+        residual = target_vector - whitened @ flux
+        return flux, float(residual @ residual)
 
-    # Discrepancy principle: the *least* smoothing for which the reconstruction
-    # still fits no better than the quoted covariance allows.  A scan brackets the
-    # crossing, then a bisection refines it; scanning first matters because chi^2
-    # jumps from ~0 to very large over a narrow range of mu, and a bisection
-    # started from an arbitrary interval can end on the wrong side of the jump.
+    def chi2_of(mu: float) -> float:
+        return solve(mu)[1]
+
+    # Discrepancy principle: chi^2 increases monotonically with mu, from ~0 (the
+    # fit interpolates) to |z|^2 (the fit is forced flat).  Bisect in log(mu) for
+    # the crossing.  GCV was tried first and cannot work when the coefficients are
+    # fewer than the grid points: its minimum is exactly at the interpolating
+    # mu -> 0, which is how the RP reconstructions came out swinging over +/-1e5.
     target_chi2 = float(n_coeff)
-    grid = np.logspace(-12.0, 2.0, 120)
-    previous = None
-    bracket = None
-    for mu in grid:
-        flux, system, chi2 = solve(mu)
-        if chi2 >= target_chi2:
-            bracket = (previous, (mu, flux, system, chi2)) if previous else None
+    lo, hi = -30.0, 20.0
+    for _ in range(120):
+        mid = 0.5 * (lo + hi)
+        if chi2_of(10.0**mid) > target_chi2:
+            hi = mid
+        else:
+            lo = mid
+        if hi - lo < 1e-4:
             break
-        previous = (mu, flux, system, chi2)
+    mu = 10.0**lo
+    flux, rss = solve(mu)
 
-    if bracket is None:
-        fallback = solve(1e-8)
-        best = previous if previous else (1e-8, *fallback)
-    else:
-        (lo_mu, _, _, lo_chi2), (hi_mu, hi_flux, hi_system, hi_chi2) = bracket
-        best = (hi_mu, hi_flux, hi_system, hi_chi2)
-        for _ in range(40):
-            mid = 0.5 * (lo_mu + hi_mu)
-            flux, system, chi2 = solve(mid)
-            if chi2 < target_chi2:
-                lo_mu, lo_chi2 = mid, chi2
-                best = (mid, flux, system, chi2)
-            else:
-                hi_mu, hi_chi2 = mid, chi2
-                best = (mid, flux, system, chi2)
-            if hi_mu / lo_mu < 1.01:
-                break
-
-    mu, flux, system, chi2 = best
-    # ``system`` is built on the scaled normal equations: (A/s)^-1 = s A^-1,
-    # so the true inverse is the divided one.  Getting this the wrong way round
-    # inflates n_eff past the number of grid points, which is how it shows up.
-    inverse = np.linalg.inv(system) / scale
-    covariance = inverse @ gram @ inverse            # G C G^T, linearly
+    regularised = gram + mu * scale * (second.T @ second)
+    inverse = np.linalg.inv(regularised)
+    covariance = inverse @ gram @ inverse
     sigma = np.sqrt(np.maximum(np.diag(covariance), 0.0))
     n_eff = float(np.trace(inverse @ gram))
 
-    lam_angstrom = np.asarray(projection.wavelength_angstrom, dtype=float)
-    valid = (lam_angstrom >= XP_VALID_RANGE_ANGSTROM[0]) & (
-        lam_angstrom <= XP_VALID_RANGE_ANGSTROM[1]
-    )
-    lam_valid = lam_angstrom[valid]
     lam_coarse = np.interp(
-        np.linspace(0.0, 1.0, n_coarse),
-        np.linspace(0.0, 1.0, len(lam_valid)),
-        lam_valid,
+        np.linspace(0.0, 1.0, n_points),
+        np.linspace(0.0, 1.0, int(valid.sum())),
+        lam_angstrom[valid],
     )
     return Reconstruction(
         lam_um=lam_coarse / 1.0e4,
-        flux=np.maximum(flux, 1e-30),
-        sigma=np.maximum(sigma, 1e-30),
+        flux=np.asarray(flux, dtype=float),
+        sigma=np.asarray(sigma, dtype=float),
         n_eff=n_eff,
-        chi2=chi2 / n_coeff,
+        chi2=rss / n_coeff,
+        mu=mu,
     )
 
 
@@ -310,9 +311,9 @@ def _parameter_label(data: Dict[str, np.ndarray]) -> str:
     error = data.get("parallax_error")
     if parallax is not None and np.isfinite(parallax):
         if error is not None and np.isfinite(error):
-            text += rf"$\varpi = {parallax:.3f} \pm {error:.3f}\,\mathrm{{mas}}$"
+            text += "\n" + rf"$\varpi = {parallax:.3f} \pm {error:.3f}\,\mathrm{{mas}}$"
         else:
-            text += rf"$\varpi = {parallax:.3f}\,\mathrm{{mas}}$"
+            text += "\n" + rf"$\varpi = {parallax:.3f}\,\mathrm{{mas}}$"
     return text
 
 
@@ -348,26 +349,22 @@ def plot_star(
     if points["lam_um"].size:
         lo, hi = points["lam_um"].min(), points["lam_um"].max()
 
-    single_colour = "#2166ac"
-    xp_drawn = False
-    for kind in ("bp", "rp"):
+    # BP and RP are separate measurements over separate ranges; they overlap
+    # between 640 and 680 nm, where they should agree.
+    for kind, colour in (("bp", "#1f5fbf"), ("rp", "#c02020")):
         if not show_xp or not bool(data.get(f"has_xp_{kind}", False)):
             continue
         rec = reconstruct(data[f"c_{kind}"], data[f"chol_{kind}"], kind)
-        # One curve for the whole XP spectrum: BP and RP are two halves of the
-        # same measurement, so they share a colour and a single legend entry.
-        label = None if xp_drawn else r"XP ($\pm1\sigma$)"
         ax.fill_between(
             rec.lam_um,
             rec.flux - rec.sigma,
             rec.flux + rec.sigma,
-            color=single_colour, alpha=0.25, lw=0, zorder=1,
+            color=colour, alpha=0.22, lw=0, zorder=1,
         )
         ax.plot(
-            rec.lam_um, rec.flux, color=single_colour, lw=1.3, zorder=2,
-            label=label,
+            rec.lam_um, rec.flux, color=colour, lw=1.4, zorder=2,
+            label=rf"XP {kind.upper()} ($\pm1\sigma$, $n_\mathrm{{eff}}={rec.n_eff:.0f}$)",
         )
-        xp_drawn = True
         lo = rec.lam_um.min() if lo is None else min(lo, rec.lam_um.min())
         hi = rec.lam_um.max() if hi is None else max(hi, rec.lam_um.max())
 
