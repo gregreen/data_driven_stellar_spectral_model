@@ -54,6 +54,13 @@ SKIP_BANDS = ("gaia_G", "gaia_BP", "gaia_RP")
 #: Samples per coefficient for the coarse reconstruction grid.
 COARSE_PER_COEFFICIENT = 1.8
 
+#: The wavelengths where the XP operator actually carries information, in
+#: Angstrom (330-1055 nm).  Outside it the columns of ``P`` are essentially zero
+#: and the inverse problem has nothing to say: a smoothing-only prior leaves the
+#: flux free there, and it runs away.  The reconstruction is therefore restricted
+#: to this window rather than merely penalised outside it.
+XP_VALID_RANGE_ANGSTROM = (3300.0, 10550.0)
+
 
 # ---------------------------------------------------------------------------
 # Photometry -> f_lambda
@@ -192,9 +199,13 @@ def reconstruct(
     # Fold the model flux unit into the operator, so the unknown is the quantity
     # the axis shows (1e-18 W m^-2 nm^-1).  Otherwise P has entries of order
     # 1e17 and every normal equation is numerically meaningless.
-    design = (
-        projection.matrix * FLUX_UNIT_W_M2_NM
-    ) @ _resample_matrix(projection.matrix.shape[1], n_coarse)
+    lam_angstrom = np.asarray(projection.wavelength_angstrom, dtype=float)
+    valid = (lam_angstrom >= XP_VALID_RANGE_ANGSTROM[0]) & (
+        lam_angstrom <= XP_VALID_RANGE_ANGSTROM[1]
+    )
+    design = (projection.matrix[:, valid] * FLUX_UNIT_W_M2_NM) @ _resample_matrix(
+        int(valid.sum()), n_coarse
+    )
     whitened = np.linalg.solve(factor, design)          # L^-1 P_red
     target = np.linalg.solve(factor, np.asarray(coefficients, dtype=float))
 
@@ -261,15 +272,15 @@ def reconstruct(
     sigma = np.sqrt(np.maximum(np.diag(covariance), 0.0))
     n_eff = float(np.trace(inverse @ gram))
 
-    lam_angstrom = np.asarray(
-        np.load(Path(__file__).resolve().parents[1] / "data" / "gaia_xp" / "projection.npz")[
-            "lam_model_angstrom"
-        ]
-    )[projection.start : projection.stop]
+    lam_angstrom = np.asarray(projection.wavelength_angstrom, dtype=float)
+    valid = (lam_angstrom >= XP_VALID_RANGE_ANGSTROM[0]) & (
+        lam_angstrom <= XP_VALID_RANGE_ANGSTROM[1]
+    )
+    lam_valid = lam_angstrom[valid]
     lam_coarse = np.interp(
         np.linspace(0.0, 1.0, n_coarse),
-        np.linspace(0.0, 1.0, len(lam_angstrom)),
-        lam_angstrom,
+        np.linspace(0.0, 1.0, len(lam_valid)),
+        lam_valid,
     )
     return Reconstruction(
         lam_um=lam_coarse / 1.0e4,
@@ -337,27 +348,34 @@ def plot_star(
     if points["lam_um"].size:
         lo, hi = points["lam_um"].min(), points["lam_um"].max()
 
-    for kind, colour in (("bp", "#4575b4"), ("rp", "#d73027")):
+    single_colour = "#2166ac"
+    xp_drawn = False
+    for kind in ("bp", "rp"):
         if not show_xp or not bool(data.get(f"has_xp_{kind}", False)):
             continue
         rec = reconstruct(data[f"c_{kind}"], data[f"chol_{kind}"], kind)
+        # One curve for the whole XP spectrum: BP and RP are two halves of the
+        # same measurement, so they share a colour and a single legend entry.
+        label = None if xp_drawn else r"XP ($\pm1\sigma$)"
         ax.fill_between(
             rec.lam_um,
-            np.maximum(rec.flux - rec.sigma, 1e-30),
+            rec.flux - rec.sigma,
             rec.flux + rec.sigma,
-            color=colour, alpha=0.18, lw=0, zorder=1,
+            color=single_colour, alpha=0.25, lw=0, zorder=1,
         )
-        ax.plot(rec.lam_um, rec.flux, color=colour, lw=1.2, zorder=2,
-                label=f"XP {kind.upper()} (n_eff={rec.n_eff:.0f})")
-        ax.plot(rec.lam_um, rec.flux, ".", color=colour, ms=2, zorder=2)
+        ax.plot(
+            rec.lam_um, rec.flux, color=single_colour, lw=1.3, zorder=2,
+            label=label,
+        )
+        xp_drawn = True
         lo = rec.lam_um.min() if lo is None else min(lo, rec.lam_um.min())
         hi = rec.lam_um.max() if hi is None else max(hi, rec.lam_um.max())
 
     if points["lam_um"].size:
         ax.errorbar(
             points["lam_um"], points["f"], yerr=points["sigma"],
-            fmt="o", ms=3.2, color="k", ecolor="0.35", elinewidth=0.8,
-            capsize=0, zorder=4, label="bands",
+            fmt="o", ms=3.5, color="k", ecolor="k", elinewidth=1.3,
+            capsize=2.5, capthick=1.3, zorder=4, label="photometry",
         )
         for x, f, width in zip(points["lam_um"], points["f"], points["fwhm_um"]):
             if not np.isfinite(width):

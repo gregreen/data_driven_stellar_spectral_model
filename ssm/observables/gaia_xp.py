@@ -270,6 +270,7 @@ class Projection:
     start: int           # first model grid point the operator covers
     stop: int            # one past the last
     offset: np.ndarray   # (n_coeff,), the affine constant b = S(0)
+    wavelength_angstrom: np.ndarray = None  # (stop - start,) grid of the columns
 
     @property
     def n_coeff(self) -> int:
@@ -297,6 +298,9 @@ def load_projection(kind: str, path: Optional[Path] = None) -> Projection:
         start=start,
         stop=stop,
         offset=np.asarray(data[f"{kind}_offset"], dtype=np.float64),
+        wavelength_angstrom=np.asarray(data["lam_model_angstrom"], dtype=float)[
+            start:stop
+        ],
     )
     if projection.matrix.shape[1] != projection.stop - projection.start:
         raise ValueError(
