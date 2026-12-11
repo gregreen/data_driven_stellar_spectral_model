@@ -112,6 +112,7 @@ def init_calibration(
     *,
     scale: float = 1.0,
     floor: float = 0.01,
+    nu: float | None = None,
 ) -> Calibration:
     """Start at the reported uncertainties, with the old fixed floor.
 
@@ -123,23 +124,59 @@ def init_calibration(
         ln_scale=jnp.zeros((n_band,), dtype=jnp.float32),
         ln_add=jnp.full((n_band,), jnp.log(floor**2), dtype=jnp.float32),
         raw_nu=jnp.full(
-            (n_band,), _inv_softplus(cfg.calib_nu_anchor - 2.0), dtype=jnp.float32
+            (n_band,),
+            _inv_softplus((cfg.calib_nu_anchor if nu is None else nu) - 2.0),
+            dtype=jnp.float32,
         ),
     )
 
 
-def calibration_regularization(calib: Calibration, cfg: ModelConfig):
-    """Gaussian priors on the calibration, on the same -2 ln scale as the data."""
-    ln_add_anchor = jnp.log(cfg.calib_floor_init**2)
-    raw_nu_anchor = _inv_softplus(cfg.calib_nu_anchor - 2.0)
-    reg = jnp.mean((calib.ln_scale / cfg.calib_ln_scale_prior_sd) ** 2)
-    reg = reg + jnp.mean(
-        ((calib.ln_add - ln_add_anchor) / cfg.calib_ln_add_prior_sd) ** 2
-    )
-    reg = reg + jnp.mean(
-        ((calib.raw_nu - raw_nu_anchor) / cfg.calib_nu_prior_sd) ** 2
-    )
+def calibration_regularization(
+    calib: Calibration,
+    cfg: ModelConfig,
+    *,
+    floor: float | None = None,
+    nu_anchor: float | None = None,
+    ln_scale_sd: float | None = None,
+    ln_add_sd: float | None = None,
+    nu_sd: float | None = None,
+):
+    """Gaussian priors on the calibration, on the same -2 ln scale as the data.
+
+    The defaults are the photometric ones; the Gaia XP instruments pass their
+    own anchors and widths (see :func:`xp_calibration_regularization`).
+    """
+    floor = cfg.calib_floor_init if floor is None else floor
+    nu_anchor = cfg.calib_nu_anchor if nu_anchor is None else nu_anchor
+    ln_scale_sd = cfg.calib_ln_scale_prior_sd if ln_scale_sd is None else ln_scale_sd
+    ln_add_sd = cfg.calib_ln_add_prior_sd if ln_add_sd is None else ln_add_sd
+    nu_sd = cfg.calib_nu_prior_sd if nu_sd is None else nu_sd
+
+    ln_add_anchor = jnp.log(floor**2)
+    raw_nu_anchor = _inv_softplus(nu_anchor - 2.0)
+    reg = jnp.mean((calib.ln_scale / ln_scale_sd) ** 2)
+    reg = reg + jnp.mean(((calib.ln_add - ln_add_anchor) / ln_add_sd) ** 2)
+    reg = reg + jnp.mean(((calib.raw_nu - raw_nu_anchor) / nu_sd) ** 2)
     return 0.5 * reg
+
+
+def xp_calibration_regularization(calib: Calibration, cfg: ModelConfig):
+    """Priors for the two XP instruments, looser than the photometric ones.
+
+    The XP coefficients are measured to ~0.1 %, so the model's own misfit, not
+    the archive covariance, sets the error budget: the floor has to be free to
+    move by a factor of several, and the outlier rate is allowed to differ from
+    the photometric anchor.
+    """
+    return calibration_regularization(
+        calib,
+        cfg,
+        floor=cfg.xp_floor_init,
+        nu_anchor=cfg.xp_nu_init,
+        ln_scale_sd=cfg.xp_ln_scale_prior_sd,
+        ln_add_sd=cfg.xp_ln_add_prior_sd,
+        nu_sd=cfg.xp_nu_prior_sd,
+    )
 
 
 def effective_sigma(sigma, calib: Calibration):

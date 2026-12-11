@@ -165,8 +165,11 @@ def test_only_the_calibration_is_labelled_calib():
     all_leaves, _ = jax.tree_util.tree_flatten(labels)
     assert set(calib_leaves) == {"calib"}
     assert len(calib_leaves) == 3, "ln_scale, ln_add, raw_nu"
-    assert all_leaves.count("calib") == 3
-    assert all_leaves.count("model") == len(all_leaves) - 3
+    xp_leaves, _ = jax.tree_util.tree_flatten(labels.xp_calib)
+    assert set(xp_leaves) == {"calib"} and len(xp_leaves) == 3
+    # the photometric calibration and the BP/RP calibration, three leaves each
+    assert all_leaves.count("calib") == 6
+    assert all_leaves.count("model") == len(all_leaves) - 6
 
 
 def test_calibration_ramp_is_frozen_then_released():

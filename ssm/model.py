@@ -53,10 +53,16 @@ class GlobalParams:
     #: factor per instrument: ``b`` is negligible (~1e-8 of a G = 15 vector), so
     #: this parameter is in practice the XP absolute calibration.
     xp_zp: jnp.ndarray = None  # (2,)
+    #: Scale, fractional floor and nu of the two XP instruments (BP, RP), in the
+    #: same optimiser group as ``calib`` -- they are different observables, so
+    #: they get separate calibration terms.
+    xp_calib: Calibration = None  # (2,)
 
     def __post_init__(self):
         if self.xp_zp is None:
             self.xp_zp = jnp.zeros((2,), dtype=jnp.float32)
+        if self.xp_calib is None:
+            self.xp_calib = init_calibration(2, ModelConfig(), floor=0.02)
 
     # -- pytree protocol, so GlobalParams can cross a jit boundary ----------
     def tree_flatten(self):
@@ -70,6 +76,7 @@ class GlobalParams:
             self.parallax_zp,
             self.calib,
             self.xp_zp,
+            self.xp_calib,
         )
         return children, None
 
@@ -116,6 +123,9 @@ def init_global(
             bandset.n_band, cfg, floor=cfg.calib_floor_init
         ),
         xp_zp=jnp.zeros((2,), dtype=jnp.float32),
+        xp_calib=init_calibration(
+            2, cfg, floor=cfg.xp_floor_init, nu=cfg.xp_nu_init
+        ),
     )
 
 

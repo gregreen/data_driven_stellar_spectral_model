@@ -129,6 +129,28 @@ the GN step maximises likelihood **times** prior.
 Observables return a `Block(r, w, deviance)` (`ssm/observables/base.py`), so a
 new observable declares its own normalisation instead of assuming Gaussianity.
 
+## The Gaia XP likelihood
+
+Each instrument (BP, RP) is a Student-t over its whole coefficient vector
+(`d = 51`, `55`), with the covariance
+
+```
+C_eff = scale^2 C_archive + floor^2 diag(c_obs^2)
+```
+
+and its **own** `scale`, `floor` and `nu` (`GlobalParams.xp_calib`) plus its own
+magnitude offset (`xp_zp`): BP and RP are different observables.  The floor is a
+fractional error on each coefficient, which is what the model's misfit looks like
+at XP's ~0.1 % precision; `c_obs` rather than the prediction keeps `C_eff`
+independent of the latent, so the Jacobian does not see it.  Initial floor 2 %,
+`nu = 25`; the priors (ln scale sd 0.3, ln floor-variance sd 2, raw-nu sd 1) are
+looser than the photometric ones for the same reason.  A fixed lower bound of
+`1e-6` on the floor variance (`XP_FLOOR_MIN`) keeps the float32 Cholesky alive:
+the archive covariances reach condition numbers of 1e12, and without it 12 of
+3000 stars failed.  A star with no spectrum in one instrument contributes
+exactly nothing for that instrument and is still scored on all its other
+observables.
+
 ## Uncertainty calibration
 
 Per band, in log space:

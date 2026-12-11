@@ -194,3 +194,94 @@ def test_the_per_observable_means_use_the_stars_that_have_the_observable(setup):
     mean = train.observable_deviances(parts, obs)["dev_xp_bp"]
     only = float(parts["xp_bp"][0])  # the single star that has a BP spectrum
     assert float(mean) == pytest.approx(only, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# The XP Student-t: separate BP and RP calibration
+# ---------------------------------------------------------------------------
+def _with_xp_calib(gp, kind, **changes):
+    """``gp`` with one instrument's calibration entry replaced."""
+    import dataclasses
+
+    from ssm import calibration as cal
+
+    i = {"bp": 0, "rp": 1}[kind]
+    c = gp.xp_calib
+    fields = {
+        "ln_scale": c.ln_scale,
+        "ln_add": c.ln_add,
+        "raw_nu": c.raw_nu,
+    }
+    for name, value in changes.items():
+        fields[name] = fields[name].at[i].set(value)
+    return dataclasses.replace(gp, xp_calib=cal.Calibration(**fields))
+
+
+def test_bp_and_rp_have_separate_calibration(setup):
+    cfg, bandset, gp, u = setup
+    obs = _star(np.random.default_rng(7))
+    base = latent.star_deviance_parts(gp, u, obs, cfg, bandset)
+    moved = latent.star_deviance_parts(
+        _with_xp_calib(gp, "bp", ln_add=jnp.log(0.1**2)), u, obs, cfg, bandset
+    )
+    assert float(moved["xp_bp"]) != pytest.approx(float(base["xp_bp"]), rel=1e-3)
+    assert float(moved["xp_rp"]) == pytest.approx(float(base["xp_rp"]), rel=1e-6)
+
+
+def test_each_instrument_has_its_own_nu(setup):
+    cfg, bandset, gp, u = setup
+    obs = _star(np.random.default_rng(8))
+    obs["c_rp"] = obs["c_rp"] * 1.0e3  # a wild outlier in RP only
+    base = latent.star_deviance_parts(gp, u, obs, cfg, bandset)
+    heavy = latent.star_deviance_parts(
+        _with_xp_calib(gp, "rp", raw_nu=-3.0), u, obs, cfg, bandset
+    )  # nu ~ 2.05: very heavy tails
+    assert float(heavy["xp_rp"]) < float(base["xp_rp"])
+    assert float(heavy["xp_bp"]) == pytest.approx(float(base["xp_bp"]), rel=1e-6)
+
+
+def test_the_xp_block_is_a_student_t_over_the_whole_vector(setup):
+    """Weight is (nu + d)/(nu + chi^2), one number for all d coefficients."""
+    cfg, bandset, gp, u = setup
+    obs = _star(np.random.default_rng(9))
+    spectrum = latent.evaluate_spectrum(gp, u, cfg, bandset.lam)
+    blk = gaia_xp.block(spectrum, obs, gaia_xp.load_projection("bp", config=cfg))
+    d = N_COEFF["bp"]
+    nu = float(gp.xp_calib.nu[0])
+    chi2 = float(jnp.sum(blk.r**2))
+    assert np.allclose(np.asarray(blk.w), (nu + d) / (nu + chi2), rtol=1e-5)
+
+
+def test_the_gaussian_limit_is_recovered(setup):
+    """nu -> infinity and no floor: whitened chi^2 + ln det C + d ln 2 pi."""
+    import dataclasses
+
+    from ssm import calibration as cal
+
+    cfg, bandset, gp, u = setup
+    obs = _star(np.random.default_rng(10), rp=False)
+    gp = dataclasses.replace(
+        gp,
+        xp_calib=cal.Calibration(
+            ln_scale=jnp.zeros(2),
+            ln_add=jnp.full(2, -60.0),  # the floor vanishes, XP_FLOOR_MIN aside
+            raw_nu=jnp.full(2, 1.0e4),  # nu ~ 1e4
+        ),
+    )
+    spectrum = latent.evaluate_spectrum(gp, u, cfg, bandset.lam)
+    projection = gaia_xp.load_projection("bp", config=cfg)
+    blk = gaia_xp.block(spectrum, obs, projection)
+
+    factor = np.zeros((4, 4))
+    factor[np.tril_indices(4)] = np.asarray(obs["chol_bp"])
+    flux = np.exp(np.asarray(spectrum.ln_f)) * 1e-18
+    pred = projection.matrix @ flux[projection.start : projection.stop]
+    diff = np.asarray(obs["c_bp"]) - pred
+    cov = factor @ factor.T + np.diag(gaia_xp.XP_FLOOR_MIN * np.asarray(obs["c_bp"]) ** 2)
+    # The t's normalisation tends to d ln(2 pi) as nu -> infinity.
+    expected = (
+        diff @ np.linalg.solve(cov, diff)
+        + np.linalg.slogdet(cov)[1]
+        + 4 * np.log(2 * np.pi)
+    )
+    assert float(blk.deviance) == pytest.approx(expected, rel=2e-3)

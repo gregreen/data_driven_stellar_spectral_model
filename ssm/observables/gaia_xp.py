@@ -44,8 +44,7 @@ the full correlation matrix, which is strongly non-diagonal: the coefficients
 are not independent measurements, and treating them as such would over-weight
 directions the instrument cannot resolve.
 
-    r = L (c_obs - P f - zp_xp),  with C^-1 = L^T L,
-    -ln L = 0.5 |r|^2  (+ the log-determinant, constant in the parameters).
+    r = L (c_obs - P f - zp_xp),  with C^-1 = L^T L.
 
 ``zp_xp`` is the per-instrument offset that absorbs ``b`` along with the
 absolute flux calibration.
@@ -54,13 +53,20 @@ absolute flux calibration.
 reads ``spectrum.ln_f`` from the shared ``Spectrum`` (see
 ``observables/base.py``), so one model evaluation serves every observable.
 
-Calibration
------------
-One additive offset per instrument in magnitude space (the analogue of the
-photometric zero point) absorbs ``b`` and the absolute calibration together.  It
-is **not** in ``GlobalParams`` yet, and neither is this module part of
-``latent.star_blocks``: XP is written but not wired into the fit.  Adding the
-offset there goes with adding the block.
+What the fit uses is :func:`block`, which makes each instrument a **Student-t**
+over its whole coefficient vector (``d = 51`` for BP, ``55`` for RP) with the
+covariance
+
+    C_eff = scale^2 C_archive + floor^2 diag(c_obs^2)
+
+and a degrees-of-freedom ``nu``.  BP and RP are different observables, so each
+has its own ``scale``, ``floor`` and ``nu`` (``GlobalParams.xp_calib``) and its
+own magnitude offset (``GlobalParams.xp_zp``).  The floor is a *fractional* error
+on each coefficient, which is what the model's misfit looks like at XP's
+precision; it is bounded below (:data:`XP_FLOOR_MIN`) so that the float32
+Cholesky of the archive's nearly singular covariances always succeeds.
+
+A star without a BP (or RP) spectrum contributes nothing for that instrument.
 """
 
 from __future__ import annotations
@@ -343,22 +349,33 @@ def unpack_factor(packed, n_coeff: int):
     return zeros.at[jnp.asarray(rows), jnp.asarray(cols)].set(packed)
 
 
+#: Smallest fractional floor, as a variance.  The archive covariances have a
+#: condition number up to ~1e12; in float32 the Cholesky of such a matrix fails
+#: unless a diagonal of at least ~1e-3 of the coefficient is added (measured: 12
+#: failures in 3000 stars without it, none with it).
+XP_FLOOR_MIN = 1.0e-3
+
+
 def block(spectrum, obs, projection: Projection):
-    """Gaussian contribution of one XP instrument, in whitened coefficient space.
+    """Student-t contribution of one XP instrument.
 
-    The measurement is ``c = P f + b`` with ``C = L L^T``; the residual is
-    ``L^-1 (c_obs - c_pred)`` so that ``|r|^2`` is the deviance.  ``L`` comes
-    from the packed per-star factor in ``obs``: the covariance is a property of
-    the measurement and is kept in full, never reduced to its diagonal.
+    With ``C_eff = s^2 L L^T + f^2 diag(c^2) = K K^T`` and ``r = K^-1 (c - P f)``,
 
-    ``ln det C = 2 sum log L_ii`` is included.  It is constant in the parameters,
-    so it changes no gradient, but it makes the reported deviance a proper
-    ``-2 ln L`` and therefore comparable across runs and against other
-    observables.
+        -2 ln L = (nu + d) ln(1 + |r|^2 / nu) + 2 sum ln K_ii + norm(nu, d),
+
+    where ``d`` is the number of coefficients.  ``K`` depends on the global
+    calibration and on the *data*, not on the per-star latent, so it adds nothing
+    to the Gauss-Newton Jacobian.  The IRLS weight ``(nu + d)/(nu + |r|^2)`` is one
+    number for the whole vector, as for any Student-t block.
     """
     import jax.numpy as jnp
     import jax.scipy.linalg as jsl
 
+    from ..calibration import (
+        student_t_deviance,
+        student_t_norm,
+        student_t_weight,
+    )
     from .base import Block
 
     kind = projection.kind
@@ -372,8 +389,7 @@ def block(spectrum, obs, projection: Projection):
     # is NaN.  That NaN reaches every parameter the XP range touches.  So the
     # inputs are replaced by a harmless identity system *before* anything is
     # evaluated, and the outputs are then zeroed.
-    packed = obs[f"chol_{kind}"]
-    factor = unpack_factor(packed, n_coeff)
+    factor = unpack_factor(obs[f"chol_{kind}"], n_coeff)
     factor = jnp.where(present, factor, jnp.eye(n_coeff, dtype=factor.dtype))
     data = jnp.where(present, obs[f"c_{kind}"], 0.0)
 
@@ -384,12 +400,27 @@ def block(spectrum, obs, projection: Projection):
     scale = 10.0 ** (-0.4 * spectrum.gp.xp_zp[projection.zp_index])
     predicted = scale * linear + jnp.asarray(projection.offset)
 
-    residual = jsl.solve_triangular(factor, data - predicted, lower=True)
-    log_det = 2.0 * jnp.sum(jnp.log(jnp.diagonal(factor)))
-    deviance = jnp.sum(residual**2) + log_det
+    calib = spectrum.gp.xp_calib
+    i = projection.zp_index
+    cov = calib.scale[i] ** 2 * (factor @ factor.T) + jnp.diag(
+        (calib.add_var[i] + XP_FLOOR_MIN) * data**2
+    )
+    # An absent instrument has ``data = 0``, so ``cov = scale^2 I``: harmless.
+    k = jnp.linalg.cholesky(cov)
+    residual = jsl.solve_triangular(k, data - predicted, lower=True)
+
+    d = jnp.asarray(float(n_coeff))
+    nu = calib.nu[i]
+    chi2 = jnp.sum(residual**2)
+    deviance = (
+        student_t_deviance(chi2, d, nu)
+        + 2.0 * jnp.sum(jnp.log(jnp.diagonal(k)))
+        + student_t_norm(nu, d)
+    )
+    weight = student_t_weight(chi2, d, nu)
 
     return Block(
         r=jnp.where(present, residual, 0.0),
-        w=jnp.where(present, 1.0, 0.0) * jnp.ones_like(residual),
+        w=jnp.where(present, weight, 0.0) * jnp.ones_like(residual),
         deviance=jnp.where(present, deviance, 0.0),
     )

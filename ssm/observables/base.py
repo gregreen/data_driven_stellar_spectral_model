@@ -41,8 +41,10 @@ Notes on the observables implemented so far
     Gaia parallax, ``varpi = parallax_zp + 1/r`` (mas for r in kpc).  Gaussian.
 ``gaia_xp.py``
     The BP/RP coefficient vector, whitened by the coefficient covariance from
-    the archive (``L (c_obs - c_pred)``), with one learned scale per
-    instrument and no floor.
+    the archive, as a Student-t over each instrument's whole coefficient vector.
+    ``C_eff = scale^2 C + floor^2 diag(c_obs^2)``; BP and RP each have their own
+    scale, fractional floor, ``nu`` and magnitude offset.  An instrument a star
+    lacks contributes nothing.
 ``euclid.py``
     *Placeholder.*  Resample ``spectrum.ln_f`` onto the NISP pixel grid and use
     the per-pixel covariance from the archive.

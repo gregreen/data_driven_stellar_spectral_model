@@ -36,7 +36,7 @@ import optax
 from tqdm import tqdm
 
 from . import progress, registry
-from .calibration import calibration_regularization
+from .calibration import calibration_regularization, xp_calibration_regularization
 from .config import MODELS_DIR, ModelConfig, PLOT_DIR, WavelengthGrid
 from .dataset import load_observations
 from .filters import BandSet, load_band_set
@@ -212,7 +212,8 @@ def regularization_terms(
             + 0.5 * jnp.mean((gp.xp_zp / cfg.sigma_xp_zp) ** 2)
         ),
         "parallax": 0.5 * (gp.parallax_zp / cfg.sigma_parallax_zp) ** 2,
-        "calibration": calibration_regularization(gp.calib, cfg),
+        "calibration": calibration_regularization(gp.calib, cfg)
+        + xp_calibration_regularization(gp.xp_calib, cfg),
     }
 
 
@@ -237,6 +238,7 @@ def param_labels(gp: GlobalParams):
         parallax_zp="model",
         calib=jax.tree_util.tree_map(lambda _: "calib", gp.calib),
         xp_zp="model",
+        xp_calib=jax.tree_util.tree_map(lambda _: "calib", gp.xp_calib),
     )
 
 

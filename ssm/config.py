@@ -363,6 +363,17 @@ class ModelConfig:
     #: weaker link, and a tight prior here would force the discrepancy into the
     #: per-star distances instead.
     sigma_xp_zp: float = 0.05
+    #: Gaia XP is a Student-t over each instrument's coefficient vector, with a
+    #: learned scale, floor and nu *per instrument* (BP, RP).  The covariance is
+    #:     C_eff = scale^2 C_archive + floor^2 diag(c_obs^2),
+    #: i.e. the floor is a **fractional** error on each coefficient.  Initial
+    #: values and prior widths; the priors are much looser than the photometric
+    #: ones, because the model's misfit, not the archive covariance, dominates.
+    xp_floor_init: float = 0.02
+    xp_nu_init: float = 25.0
+    xp_ln_scale_prior_sd: float = 0.3
+    xp_ln_add_prior_sd: float = 2.0
+    xp_nu_prior_sd: float = 1.0
     #: Whether the XP forward model includes the affine constant measured from the
     #: simulator's zero spectrum.  **Off by default.**
     #:
