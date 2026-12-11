@@ -49,18 +49,36 @@ def evaluate_spectrum(gp, u, cfg, lam) -> Spectrum:
     )
 
 
-def prior_block(obs, u, cfg) -> Block:
-    """The harmonized-parameter prior on theta, and the prior on xi.
+def prior_block(gp, obs, u, cfg) -> Block:
+    """The priors on theta, xi and, where a dust map covers the star, on E.
 
     Gaussian, hence weight 1.  **This is part of the objective the Gauss-Newton
     step maximizes**: a star's solution is the maximum of its likelihood times
     its prior, not of the likelihood alone.
+
+    The dust map is a Gaussian *observation of E*, not of ``ln E``: near zero
+    extinction the map's uncertainty is comparable to its value and a log-normal
+    would be meaningless.  The map's own units differ from ours by a learned
+    factor ``s`` per map, so the observation is ``E_hat ~ N(E / s, sigma^2)``;
+    ``sigma`` is fixed data, so there is no ``ln sigma`` term.  A star with no map
+    tier gets no row at all (inputs replaced before evaluation, output zeroed).
     """
     chol = obs["prior_chol"]
     r_theta = chol.T @ (u[:4] - obs["prior_mean"])
     r_xi = (u[6] / cfg.xi_scale)[None]
-    r = jnp.concatenate([r_theta, r_xi])
-    return Block(r=r, w=jnp.ones_like(r), deviance=jnp.sum(r**2))
+    rows = [r_theta, r_xi]
+    weights = [jnp.ones_like(r_theta), jnp.ones_like(r_xi)]
+    if "E_tier" in obs:
+        tier = obs["E_tier"]
+        has = tier > 0
+        scale = jnp.exp(gp.ln_s_dust[jnp.where(has, tier, 0)])
+        sigma = jnp.where(has, obs["E_sigma"], 1.0)
+        r_e = (jnp.exp(u[5]) / scale - jnp.where(has, obs["E_hat"], 0.0)) / sigma
+        r_e = jnp.where(has, r_e, 0.0)[None]
+        rows.append(r_e)
+        weights.append(jnp.where(has, 1.0, 0.0)[None])
+    r = jnp.concatenate(rows)
+    return Block(r=r, w=jnp.concatenate(weights), deviance=jnp.sum(r**2))
 
 
 def named_blocks(gp, u, obs, cfg, bandset):
@@ -81,7 +99,7 @@ def named_blocks(gp, u, obs, cfg, bandset):
     blocks += [
         ("photometry", photometry.block(spectrum, obs, bandset)),
         ("parallax", parallax.block(spectrum, obs)),
-        ("prior", prior_block(obs, u, cfg)),
+        ("prior", prior_block(gp, obs, u, cfg)),
     ]
     return blocks
 
@@ -112,7 +130,7 @@ def star_residual(gp, u, obs, cfg, bandset):
     """Whitened residual vector for one star.
 
     Layout: ``[XP bp, XP rp, n_band photometry, 1 parallax, 4 theta prior,
-    1 xi prior]``, the XP blocks only when the table carries them.
+    1 xi prior, 1 E prior]``, the XP and E rows only when the table carries them.
     The weights are dropped here because this is what ``jax.jacfwd``
     differentiates, and the weights are held constant across the step.
     """

@@ -57,8 +57,15 @@ class GlobalParams:
     #: same optimiser group as ``calib`` -- they are different observables, so
     #: they get separate calibration terms.
     xp_calib: Calibration = None  # (2,)
+    #: ``ln s`` per dust map (none, Bayestar19, DECaPS, CSFD): the dust-map value
+    #: is a measurement of ``E / s`` in the map's own units.
+    ln_s_dust: jnp.ndarray = None  # (4,)
 
     def __post_init__(self):
+        if self.ln_s_dust is None:
+            self.ln_s_dust = jnp.log(
+                jnp.asarray(ModelConfig().dust_s_init, dtype=jnp.float32)
+            )
         if self.xp_zp is None:
             self.xp_zp = jnp.zeros((2,), dtype=jnp.float32)
         if self.xp_calib is None:
@@ -77,6 +84,7 @@ class GlobalParams:
             self.calib,
             self.xp_zp,
             self.xp_calib,
+            self.ln_s_dust,
         )
         return children, None
 
@@ -126,6 +134,7 @@ def init_global(
         xp_calib=init_calibration(
             2, cfg, floor=cfg.xp_floor_init, nu=cfg.xp_nu_init
         ),
+        ln_s_dust=jnp.log(jnp.asarray(cfg.dust_s_init, dtype=jnp.float32)),
     )
 
 

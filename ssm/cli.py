@@ -297,6 +297,54 @@ def cmd_build_observations(args):
     build_observations(force=args.force)
 
 
+def cmd_fetch_dustmaps(args):
+    """Download Bayestar19, DECaPS (mean only) and CSFD into ``data/dustmaps``."""
+    import dustmaps.bayestar
+    import dustmaps.csfd
+    import dustmaps.decaps
+
+    from . import dust
+
+    dust.configure()
+    dustmaps.csfd.fetch()
+    dustmaps.bayestar.fetch(version="bayestar2019")
+    dustmaps.decaps.fetch(mean_only=True, silence_warnings=True)
+
+
+def cmd_dust_priors(args):
+    """Evaluate the dust maps at every star and store the E prior in the table."""
+    import json
+
+    import h5py
+    import numpy as np
+
+    from . import dust
+
+    path = Path(args.observations or OBSERVATIONS_PATH)
+    with h5py.File(path, "r") as handle:
+        star = handle["star"]
+        table = {
+            key: np.asarray(star[key][:])
+            for key in ("ra", "dec", "parallax", "parallax_error", "use_parallax")
+        }
+    args_ = (
+        table["ra"],
+        table["dec"],
+        table["parallax"],
+        table["parallax_error"],
+        table["use_parallax"],
+    )
+    ratios = dust.measure_ratios(*args_, max_stars=args.max_stars)
+    s_init = dust.initial_scales(ratios)
+    print(json.dumps(ratios, indent=2))
+    print("initial scales (none, bayestar19, decaps, csfd):", s_init)
+    if args.measure_only:
+        return
+    priors = dust.compute_priors(*args_)
+    dust.write_dust_group(path, priors, s_init=np.asarray(s_init), ratios=json.dumps(ratios))
+    print(f"wrote {path}:/dust")
+
+
 def cmd_train(args):
     from .train import train
 
@@ -310,6 +358,10 @@ def cmd_train(args):
     if args.learning_rate is not None:
         overrides["learning_rate"] = args.learning_rate
     overrides.update(_grid_overrides(args))
+    if args.stage is not None:
+        overrides["stage"] = args.stage
+    if args.init_from is not None:
+        overrides["init_from"] = args.init_from
     cfg = ModelConfig(**overrides)
     cfg.run_name = args.run_name
     if Path(FILTERS_PATH).exists() is False:
@@ -620,7 +672,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_build_observations)
 
+    sp = sub.add_parser(
+        "fetch-dustmaps", help="download Bayestar19, DECaPS (mean) and CSFD (~9 GB)"
+    )
+    sp.set_defaults(func=cmd_fetch_dustmaps)
+
+    sp = sub.add_parser(
+        "dust-priors",
+        help="evaluate the dust maps at every star and store the E prior",
+    )
+    sp.add_argument("--observations", default=None, help="observation table to extend")
+    sp.add_argument("--measure-only", action="store_true", help="only compare the maps")
+    sp.add_argument("--max-stars", type=int, default=60000, help="stars for the comparison")
+    sp.set_defaults(func=cmd_dust_priors)
+
     sp = sub.add_parser("train", help="interlaced Adam + Gauss-Newton")
+    sp.add_argument(
+        "--stage",
+        choices=["frozen", "latent", "full"],
+        default=None,
+        help="frozen: stars+calibration fixed (high-quality subset); "
+        "latent: stars free, calibration fixed (subset); full: everything (default)",
+    )
+    sp.add_argument("--init-from", default=None, help="run directory to start from")
     sp.add_argument("--run-name", default="debug")
     sp.add_argument("--epochs", type=int, default=None)
     sp.add_argument("--batch-size", type=int, default=None)

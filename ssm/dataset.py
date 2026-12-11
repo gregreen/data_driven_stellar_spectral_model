@@ -250,4 +250,8 @@ def load_observations(path: Path = OBSERVATIONS_PATH) -> dict:
         from .xp_data import load_xp
 
         out.update(load_xp(path, len(star["source_id"])))
+    # The dust-map prior on E, when ``ssm dust-priors`` has been run.
+    from .dust import load_dust
+
+    out.update(load_dust(path))
     return out

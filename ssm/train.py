@@ -43,6 +43,7 @@ from .filters import BandSet, load_band_set
 from .latent import solve_batch, star_deviance_parts
 from .model import GlobalParams, init_global, initial_latent, intrinsic_ln_f
 from .network import l2_penalty
+from .subset import high_quality
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +61,9 @@ OBS_KEYS = (
 #: Extra per-star arrays that arrive with the Gaia XP group.  Kept separate so
 #: that a table without XP trains exactly as before.
 XP_KEYS = ("c_bp", "chol_bp", "c_rp", "chol_rp", "has_xp_bp", "has_xp_rp")
+
+#: The dust-map prior on E, when the table carries it.
+DUST_KEYS = ("E_hat", "E_sigma", "E_tier")
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +208,15 @@ def regularization_terms(
             cfg.l2_ln_r0 * jnp.mean((gp.ln_r0 - ln_r0_init) ** 2)
             + cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
             + cfg.l2_dln_r * jnp.mean(gp.dln_r**2)
+            # the learned dust-map scales (index 0 is a placeholder)
+            + 0.5
+            * jnp.mean(
+                (
+                    (gp.ln_s_dust[1:] - jnp.log(jnp.asarray(cfg.dust_s_init[1:])))
+                    / cfg.sigma_ln_s_dust
+                )
+                ** 2
+            )
         ),
         "photometry": (
             0.5 * jnp.mean((gp.zp / cfg.sigma_zp) ** 2)
@@ -222,23 +235,72 @@ def regularization(gp: GlobalParams, cfg: ModelConfig, ln_r0_init, bandset: Band
     return sum(terms[name] for name in PENALTY_GROUPS)
 
 
-def param_labels(gp: GlobalParams):
-    """Label every leaf ``"model"`` or ``"calib"`` for ``optax.multi_transform``.
+#: Parameter groups, for freezing.  Every leaf of ``GlobalParams`` is in one.
+GROUPS = (
+    "net",
+    "ln_r0",
+    "dln_r",
+    "zp",
+    "shape",
+    "parallax_zp",
+    "calib",
+    "xp_zp",
+    "xp_calib",
+    "dust_scale",
+)
+CALIBRATION_GROUPS = ("zp", "shape", "parallax_zp", "calib", "xp_zp", "xp_calib")
 
-    The two groups differ in learning rate, and the calibration one additionally
-    carries the freeze/ramp schedule.
+#: ``fit_latents``: run the per-star Gauss-Newton solve.  ``free``: the groups
+#: the optimizer may move.  ``subset``: train on the high-quality stars only.
+STAGES = {
+    # Frozen stars, frozen calibration: a rough spectrum model and extinction
+    # curve.  ``dln_r`` only responds to xi, which is fixed at 0 here.
+    "frozen": dict(
+        fit_latents=False,
+        free=("net", "ln_r0", "dust_scale"),
+        subset=True,
+    ),
+    # Free the per-star parameters (and the curve's xi dependence); the
+    # calibration stays at its starting values.
+    "latent": dict(
+        fit_latents=True,
+        free=("net", "ln_r0", "dln_r", "dust_scale"),
+        subset=True,
+    ),
+    "full": dict(fit_latents=True, free=GROUPS, subset=False),
+}
+
+
+def stage_spec(cfg: ModelConfig) -> dict:
+    if cfg.stage not in STAGES:
+        raise ValueError(f"unknown stage {cfg.stage!r}; choose from {sorted(STAGES)}")
+    return STAGES[cfg.stage]
+
+
+def param_labels(gp: GlobalParams, free=GROUPS):
+    """Label every leaf ``"model"``, ``"calib"`` or ``"frozen"`` for ``optax.multi_transform``.
+
+    The first two differ in learning rate, and the calibration one additionally
+    carries the freeze/ramp schedule; a group not in ``free`` is not updated.
     """
+
+    def label(group, kind="model"):
+        return kind if group in free else "frozen"
+
     return GlobalParams(
-        net="model",
-        ln_r0="model",
-        dln_r="model",
-        zp="model",
-        shape_a="model",
-        shape_c="model",
-        parallax_zp="model",
-        calib=jax.tree_util.tree_map(lambda _: "calib", gp.calib),
-        xp_zp="model",
-        xp_calib=jax.tree_util.tree_map(lambda _: "calib", gp.xp_calib),
+        net=label("net"),
+        ln_r0=label("ln_r0"),
+        dln_r=label("dln_r"),
+        zp=label("zp"),
+        shape_a=label("shape"),
+        shape_c=label("shape"),
+        parallax_zp=label("parallax_zp"),
+        calib=jax.tree_util.tree_map(lambda _: label("calib", "calib"), gp.calib),
+        xp_zp=label("xp_zp"),
+        xp_calib=jax.tree_util.tree_map(
+            lambda _: label("xp_calib", "calib"), gp.xp_calib
+        ),
+        ln_s_dust=label("dust_scale"),
     )
 
 
@@ -273,9 +335,17 @@ def make_optimizer(cfg: ModelConfig, n_steps: int, gp: GlobalParams):
             optax.scale_by_schedule(calibration_ramp(cfg, n_steps)),
         ),
     }
+    transforms["frozen"] = optax.set_to_zero()
+    labels = param_labels(gp, stage_spec(cfg)["free"])
+    # Frozen leaves are zeroed *before* the global-norm clip: their (ignored)
+    # gradients must not shrink the step of the leaves that are being trained.
     return optax.chain(
+        optax.multi_transform(
+            {"model": optax.identity(), "calib": optax.identity(), "frozen": optax.set_to_zero()},
+            labels,
+        ),
         optax.clip_by_global_norm(cfg.grad_clip),
-        optax.multi_transform(transforms, param_labels(gp)),
+        optax.multi_transform(transforms, labels),
     )
 
 
@@ -300,10 +370,31 @@ def observable_deviances(parts, obs_batch) -> Dict[str, jnp.ndarray]:
     return out
 
 
+def fix_latents(gp: GlobalParams, u_batch, obs_batch):
+    """Stage ``frozen``: the per-star values at their measured settings.
+
+    theta and ``ln r`` are already at the catalog mean and the parallax distance
+    (``initial_latent``) and never move.  ``E`` is the dust-map value times the
+    learned scale ``s`` -- *differentiable in s*, which is how the dust scales get
+    learned while the stars stay fixed -- and ``xi`` is zero.
+    """
+    u = u_batch.at[:, 6].set(0.0)
+    if "E_tier" in obs_batch:
+        tier = obs_batch["E_tier"]
+        has = tier > 0
+        e_native = jnp.maximum(jnp.where(has, obs_batch["E_hat"], 0.0), 1.0e-4)
+        ln_e = jnp.log(e_native) + gp.ln_s_dust[jnp.where(has, tier, 0)]
+        u = u.at[:, 5].set(jnp.where(has, ln_e, u[:, 5]))
+    return u
+
+
 def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int, gp):
     optimizer = make_optimizer(cfg, n_steps, gp)
+    fit_latents = stage_spec(cfg)["fit_latents"]
 
     def global_loss(gp, u_batch, obs_batch, ln_r0_init):
+        if not fit_latents:
+            u_batch = fix_latents(gp, u_batch, obs_batch)
         parts = jax.vmap(star_deviance_parts, in_axes=(None, 0, 0, None, None))(
             gp, u_batch, obs_batch, cfg, bandset
         )
@@ -323,7 +414,10 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
 
     @jax.jit
     def step(gp, opt_state, u_batch, obs_batch, ln_r0_init):
-        u_batch = solve_batch(gp, u_batch, obs_batch, cfg, bandset)
+        if fit_latents:
+            u_batch = solve_batch(gp, u_batch, obs_batch, cfg, bandset)
+        else:
+            u_batch = jax.lax.stop_gradient(fix_latents(gp, u_batch, obs_batch))
         (loss, metrics), grads = jax.value_and_grad(
             global_loss, argnums=0, has_aux=True
         )(gp, u_batch, obs_batch, ln_r0_init)
@@ -346,6 +440,8 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
 
     @jax.jit
     def refit(gp, u_batch, obs_batch):
+        if not fit_latents:
+            return fix_latents(gp, u_batch, obs_batch)
         return solve_batch(gp, u_batch, obs_batch, cfg, bandset)
 
     @jax.jit
@@ -434,6 +530,23 @@ def calibrate_flux_scale(gp: GlobalParams, u_all, obs_all, bandset: BandSet, cfg
     )
 
 
+def _warm_start(run_dir: Path, gp, latent, source_id, cfg, bandset, grid):
+    """Parameters (and, where the ids match, per-star latents) of an earlier run."""
+    gp = load_global(run_dir / "params.npz", cfg, bandset, grid)
+    path = run_dir / "latents.npz"
+    if path.exists():
+        previous = np.load(path)
+        ids = np.asarray(previous["source_id"])
+        order = np.argsort(ids)
+        pos = np.searchsorted(ids[order], source_id)
+        pos = np.clip(pos, 0, len(ids) - 1)
+        found = ids[order][pos] == source_id
+        latent = np.array(latent, copy=True)
+        latent[found] = np.asarray(previous["latent"])[order[pos[found]]]
+        log.info("warm start from %s: %d of %d stars carried over", run_dir, found.sum(), len(found))
+    return gp, latent
+
+
 # ---------------------------------------------------------------------------
 # Training loop
 # ---------------------------------------------------------------------------
@@ -458,6 +571,10 @@ def train(
             "order; re-run `ssm download-filters` and `ssm build-observations`"
         )
 
+    if "dust_s_init" in obs:
+        # The scales the dust maps were put on when the priors were built.
+        cfg.dust_s_init = obs["dust_s_init"]
+
     n_star = len(obs["source_id"])
     if max_stars is not None and max_stars < n_star:
         keep = np.random.default_rng(cfg.seed).choice(n_star, max_stars, replace=False)
@@ -467,9 +584,24 @@ def train(
                 obs[key] = obs[key][keep]
         n_star = max_stars
 
+    spec = stage_spec(cfg)
     rng = np.random.default_rng(cfg.seed)
-    order = rng.permutation(n_star)
-    n_val = max(1, int(cfg.validation_fraction * n_star)) if n_star > 1 else 0
+    if spec["subset"]:
+        pool = np.flatnonzero(high_quality(obs))
+        log.info(
+            "stage %r trains on the high-quality subset: %d of %d stars",
+            cfg.stage,
+            len(pool),
+            n_star,
+        )
+        if len(pool) < 2:
+            raise RuntimeError(
+                "the high-quality subset is empty; has `ssm dust-priors` been run?"
+            )
+    else:
+        pool = np.arange(n_star)
+    order = rng.permutation(pool)
+    n_val = max(1, int(cfg.validation_fraction * len(pool))) if len(pool) > 1 else 0
     val_idx = np.sort(order[:n_val])
     train_idx = np.sort(order[n_val:])
 
@@ -477,18 +609,29 @@ def train(
     # band-integration bin, so the two must not drift apart.
     grid = WavelengthGrid(lam=bandset.lam, dlam=bandset.dlam)
     gp = init_global(cfg, grid, bandset, jax.random.PRNGKey(cfg.seed))
-    ln_r0_init = gp.ln_r0
-
     latent = initial_latent(obs["prior_mean"], obs["parallax"])
-    u_all = jnp.asarray(latent)
 
-    obs_all = {
-        key: jnp.asarray(obs[key])
-        for key in (*OBS_KEYS, *XP_KEYS)
-        if key in obs
+    # Kept on the host: the XP Cholesky factors alone are ~4 GB for 318k stars,
+    # so only the batch being worked on goes to the (shared) GPU.
+    host = {
+        key: np.asarray(obs[key]) for key in (*OBS_KEYS, *XP_KEYS, *DUST_KEYS) if key in obs
     }
 
-    gp = calibrate_flux_scale(gp, u_all, obs_all, bandset, cfg)
+    def batch_obs(idx):
+        idx = np.asarray(idx)
+        return {key: jnp.asarray(value[idx]) for key, value in host.items()}
+
+    if cfg.init_from:
+        gp, latent = _warm_start(Path(cfg.init_from), gp, latent, obs["source_id"], cfg, bandset, grid)
+        ln_r0_init = gp.ln_r0
+    else:
+        ln_r0_init = gp.ln_r0
+    u_all = jnp.asarray(latent)
+
+    if not cfg.init_from:
+        gp = calibrate_flux_scale(
+            gp, u_all, batch_obs(np.arange(min(n_star, 4096))), bandset, cfg
+        )
 
     # The freeze/ramp schedule is defined in steps, so it has to know the budget.
     n_batch = max(1, len(train_idx) // cfg.batch_size)
@@ -507,8 +650,20 @@ def train(
     step, refit, evaluate = make_functions(cfg, bandset, ln_r0_init, n_steps, gp)
     opt_state = make_optimizer(cfg, n_steps, gp).init(gp)
 
-    def batch_obs(idx):
-        return {key: obs_all[key][idx] for key in obs_all}
+    def validate(gp, u_all, vidx):
+        """Validation metrics over ``vidx``, in chunks so the GPU holds one batch."""
+        totals = {"nll": 0.0, "pen_total": 0.0, "loss": 0.0}
+        for lo in range(0, len(vidx), cfg.batch_size):
+            sl = vidx[lo : lo + cfg.batch_size]
+            vobs = batch_obs(sl)
+            u_val = refit(gp, u_all[sl], vobs)
+            u_all = u_all.at[sl].set(u_val)
+            vloss, vm = evaluate(gp, u_val, vobs, ln_r0_init)
+            w = len(sl) / len(vidx)
+            totals["nll"] += w * float(vm["nll"])
+            totals["pen_total"] += w * float(sum(vm[f"pen_{g}"] for g in PENALTY_GROUPS))
+            totals["loss"] += w * float(vloss)
+        return {**totals, "u_all": u_all}
 
     history: List[Dict[str, float]] = []
     log.info(
@@ -521,8 +676,7 @@ def train(
 
     val_every = max(1, cfg.val_every)
     progress_every = max(1, cfg.progress_every)
-    vidx = jnp.asarray(val_idx) if len(val_idx) else None
-    vobs = batch_obs(vidx) if vidx is not None else None
+    vidx = val_idx if len(val_idx) else None
 
     bar = tqdm(
         total=n_steps,
@@ -537,9 +691,7 @@ def train(
     for epoch in range(cfg.n_epochs):
         perm = rng.permutation(train_idx)
         for b in range(n_batch):
-            idx = jnp.asarray(
-                perm[b * cfg.batch_size : (b + 1) * cfg.batch_size]
-            )
+            idx = perm[b * cfg.batch_size : (b + 1) * cfg.batch_size]
             t0 = time.time()
             gp, opt_state, u_batch, metrics = step(
                 gp, opt_state, u_all[idx], batch_obs(idx), ln_r0_init
@@ -569,16 +721,8 @@ def train(
             # fit never claimed, which reads as a permanent validation gap.
             val = None
             if vidx is not None and step_count % val_every == 0:
-                u_val = refit(gp, u_all[vidx], vobs)
-                u_all = u_all.at[vidx].set(u_val)
-                vloss, vmetrics = evaluate(gp, u_val, vobs, ln_r0_init)
-                val = {
-                    "nll": float(vmetrics["nll"]),
-                    "pen_total": float(
-                        sum(vmetrics[f"pen_{g}"] for g in PENALTY_GROUPS)
-                    ),
-                    "loss": float(vloss),
-                }
+                val = validate(gp, u_all, vidx)
+                u_all = val.pop("u_all")
 
             row = progress.record(
                 step_count,

@@ -566,11 +566,46 @@ The prior on $\theta$ enters the residual stack as
 $\|L^\top(\theta - m)\|^2$ with $LL^\top = C_\mathrm{prior}^{-1}$, and `LL^T`
 is precomputed once per star in `dataset.py`.
 
-**There is no prior on $E$.**  The model maximizes the joint likelihood, so $E$
-is a free latent parameter and each star's extinction is fixed by its own data
-(multi-band photometry plus parallax).  A future version may add a prior from a
-3-D dust map (e.g. Bayestar19) and CSFD; that is the natural way to constrain
-stars whose own data leave the $E$--distance direction poorly determined.
+**A dust-map prior on $E$** (`ssm/dust.py`).  The latent is $\ln E$, but the
+prior is a Gaussian *observation of $E$* (near zero extinction a map's error is
+as large as its value, so a log-normal would mean nothing):
+$\hat E_\mathrm{map} \sim \mathcal N(E/s,\ \sigma^2)$, with the map evaluated at
+the star's parallax distance $1/\varpi$.  Each map has its own units, so $s$ (nepers
+per native unit) is a learned scale per map, started at $2.742\ln 10/2.5$ per
+Bayestar19 unit and at the *measured* ratio to Bayestar19 for the others
+(CSFD/Bayestar19 = 0.915 ± 29 % on 11 616 stars).  Three maps, the first valid one
+wins:
+
+1. **Bayestar19**: $\varpi/\sigma_\varpi > 10$, inside the footprint, at a distance
+   the map flags reliable;
+2. **DECaPS** (mean map): the same parallax quality, outside Bayestar19;
+3. **CSFD** (total column): the star is above the dust, $|z| > 400$ pc at 2σ, i.e.
+   $|\sin b|/(\varpi + 2\sigma_\varpi) > 0.4$ kpc;
+4. otherwise no prior, and $E$ is fixed by the star's own data.
+
+```bash
+ssm fetch-dustmaps                          # ~9 GB; DECaPS is repacked afterwards (~1.5 h)
+ssm dust-priors --observations data/observations_xp318k.h5
+```
+
+`dust-priors` writes `dust/{E_hat,E_sigma,E_tier,...}` into the observation file;
+`ssm train` reads it when present.  (`ssm` defaults to `data/observations.h5`
+unless `$SSM_OBSERVATIONS` or `--observations` says otherwise.)
+
+### Training stages
+
+`ssm train --stage ...` (`ssm.train.STAGES`):
+
+| stage | per-star parameters | trained | stars |
+|---|---|---|---|
+| `frozen` | fixed: $\theta$ at the catalog mean, $\ln r = -\ln\varpi$, $E = s\hat E_\mathrm{map}$, $\xi = 0$; no Gauss-Newton | network, $\ln R_0$, dust scales $s$ | high-quality subset |
+| `latent` | free (Gauss-Newton), all priors on | the same plus $\Delta\ln R$; calibration frozen | high-quality subset |
+| `full` | free | everything, calibration on its freeze/ramp schedule | all stars |
+
+The high-quality subset (`ssm/subset.py`, after Zhang, Green & Rix 2023):
+$\sigma_{T_\mathrm{eff}} < 200$ K, $\sigma_{[\mathrm{Fe/H}]},\sigma_{\log g} < 0.2$,
+$\varpi/\sigma_\varpi > 10$ with a clean RUWE, and a dust-map prior.  Each stage
+starts from the previous one with `--init-from models/<run>`.
 
 *Diagnostic:* on a small or under-trained model, $E$ absorbs any spectral-shape
 error the network has not yet learned (a blackbody is bluer than a real star, so
@@ -627,9 +662,7 @@ Working end to end:
 
 Not yet implemented:
 
-* Gaia BP/RP spectra (`observables/gaia_xp.py` has the full design);
 * Euclid NISP spectra (`observables/euclid.py`);
-* Student-t likelihoods and per-survey systematic terms;
 * checkpoint/resume and multi-GPU sharding;
 * posterior sampling / error propagation through the Fisher matrix.
 

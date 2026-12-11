@@ -229,6 +229,13 @@ class ModelConfig:
     #: extinction of each star is determined by its data.  A future version may
     #: add a prior from a 3-D dust map (e.g. Bayestar19) and CSFD.
     xi_scale: float = 1.0
+    #: The dust-map prior on ``E`` (see ``ssm/dust.py``): the map value is a
+    #: Gaussian observation of ``E / s`` with ``s`` learned per map (index 0,
+    #: "no prior", is a placeholder).  The starting scales are nepers of
+    #: attenuation at 5500 A per native map unit; the prior on ``ln s`` is the
+    #: uncertainty of that conversion.
+    dust_s_init: Tuple[float, float, float, float] = (1.0, 2.5256, 2.5256, 2.5256)
+    sigma_ln_s_dust: float = 0.15
 
     # --- hard bounds on the latent ------------------------------------------
     #: A Student-t likelihood is deliberately flat in its tails, so a star whose
@@ -300,6 +307,17 @@ class ModelConfig:
     #: the loop counts the refusals and stops the run after this many *in a row*:
     #: at that point it is not an accident, the gradient is broken.
     max_consecutive_rejections: int = 20
+
+    # --- training stage -------------------------------------------------------
+    #: ``"frozen"``: per-star parameters held at their measured values
+    #: (theta at the catalog mean, ln r = -ln parallax, E = s * E_map, xi = 0), only
+    #: the spectrum network, the extinction curve and the dust scales are
+    #: learned, on the high-quality subset.  ``"latent"``: the same subset with the
+    #: per-star Gauss-Newton solve switched on, calibration still frozen.
+    #: ``"full"``: everything free, every star.  See ``ssm.train.STAGES``.
+    stage: str = "full"
+    #: A run directory whose ``params.npz`` (and latents) this run starts from.
+    init_from: str = ""
 
     # --- progress reporting -------------------------------------------------
     #: Validation metrics every this many steps.  The Gauss-Newton refit makes
