@@ -521,7 +521,7 @@ $$
 
 The band integral is a weighted sum over the model bins and is evaluated with
 `logsumexp` (the spectrum spans ten orders of magnitude between 3000 Å and
-5.5 µm, the red edge of WISE W2 and IRAC I2).  `a` and `c` are zero-centered
+5.4 µm, the red edge of WISE W2 and IRAC I2).  `a` and `c` are zero-centered
 with narrow priors (0.05 in $\ln T$);
 `z_b` is a magnitude zero point with a 0.02 mag prior.  There is deliberately no
 constant term in the shape correction: it would be exactly degenerate with
@@ -596,7 +596,12 @@ sister project.
   no such conversion is applied anywhere: the model is defined in log flux.
 * **The model grid is owned by the filter bank.**  `train` and `predict` build
   their `WavelengthGrid` from `filters.h5`, not from `ModelConfig`, so a change
-  to `resolving_power` requires rebuilding the filters.
+  to `n_wave` (default 512 points over 3000–54000 Å, R ≈ 177) or to
+  `resolving_power` requires rebuilding the filters **and** the XP projection
+  (`ssm download-filters`, `ssm xp-projection`, with the same grid flags).  The
+  W2/I2 curves lose < 1e-4 of their weight to the 5.4 µm limit.  The previous
+  874-point (R = 300, 55000 Å) grid is kept as
+  `data/filters/filters_grid874.h5` and `data/gaia_xp/grid874/`.
 * **Unmeasured parameters.**  The harmonized catalog stores unmeasured axes with
   $\sigma = 10^9$; after adding `ERROR_FLOORS` the prior precision is ~1e-18,
   so they drop out of the quadratic form without a mask.
@@ -612,7 +617,7 @@ Working end to end:
 
 * prior sample + Gaia positions/parallax/photometry (GAVO, block queries),
   optionally enriched with Galactic-plane stars (`--n-plane`);
-* SVO filter bank (40 bands over 3000–55000 Å, i.e. 0.3–5.5 µm);
+* SVO filter bank (40 bands over 3000–54000 Å, i.e. 0.3–5.4 µm, 512 points);
 * SDSS, Pan-STARRS1, 2MASS, unWISE, J-PLUS DR4, DECaPS2, VVV and GLIMPSE
   preparation, with the Gaia-id, Gaia-crossmatch-join, upload-join and
   non-TAP (VizieR ASU) routes, and a diagnostic overview figure per survey;

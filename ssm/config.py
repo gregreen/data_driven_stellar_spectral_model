@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -154,10 +154,21 @@ class WavelengthGrid:
     def logspace(
         cls,
         lam_min: float = 3000.0,
-        lam_max: float = 55000.0,
-        resolving_power: float = 300.0,
+        lam_max: float = 54000.0,
+        resolving_power: float | None = None,
+        n_wave: int | None = 512,
     ) -> "WavelengthGrid":
-        n = max(2, int(np.ceil(resolving_power * np.log(lam_max / lam_min))) + 1)
+        """Log-spaced grid; ``n_wave`` points, or whatever ``resolving_power`` implies.
+
+        ``n_wave`` wins when both are given, because a point count is what the
+        network's output layer and every stored matrix are sized by.
+        """
+        if n_wave is not None:
+            n = max(2, int(n_wave))
+        elif resolving_power is not None:
+            n = max(2, int(np.ceil(resolving_power * np.log(lam_max / lam_min))) + 1)
+        else:
+            raise ValueError("give n_wave or resolving_power")
         lam = np.exp(np.linspace(np.log(lam_min), np.log(lam_max), n))
         edges = np.empty(n + 1)
         edges[1:-1] = np.sqrt(lam[:-1] * lam[1:])
@@ -169,6 +180,11 @@ class WavelengthGrid:
 
     def __len__(self) -> int:
         return len(self.lam)
+
+    @property
+    def resolving_power(self) -> float:
+        """``lambda / d lambda`` of the log-spaced grid (one bin = one element)."""
+        return float((len(self.lam) - 1) / np.log(self.lam_max / self.lam_min))
 
     @property
     def lam_min(self) -> float:
@@ -191,7 +207,13 @@ class ModelConfig:
     #: limit is 5.5 um, where both transmission curves reach zero.  Extend this
     #: (and re-run `download-filters`) if a W3/W4 or IRAC I4 band is added.
     lam_min: float = 3000.0
-    lam_max: float = 55000.0
+    lam_max: float = 54000.0
+    #: Number of grid points, log-spaced between ``lam_min`` and ``lam_max``;
+    #: 512 over 0.3-5.4 um is R ~ 177.  ``None`` falls back to
+    #: ``resolving_power``.  The 5.4 um limit clips < 1e-4 of the W2 and I2
+    #: response, which reaches zero near 5.5 um.
+    n_wave: Optional[int] = 512
+    #: Used only when ``n_wave`` is ``None``.
     resolving_power: float = 300.0
 
     # --- intrinsic spectrum network ---------------------------------------
@@ -366,7 +388,7 @@ class ModelConfig:
 
     def wavelength_grid(self) -> WavelengthGrid:
         return WavelengthGrid.logspace(
-            self.lam_min, self.lam_max, self.resolving_power
+            self.lam_min, self.lam_max, self.resolving_power, self.n_wave
         )
 
     # -- serialisation ------------------------------------------------------
@@ -376,6 +398,12 @@ class ModelConfig:
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ModelConfig":
         known = {f.name for f in fields(cls)}
+        d = dict(d)
+        # A config written before ``n_wave`` existed defined its grid by the
+        # resolving power; reading it with the new default would silently
+        # change the grid.
+        if "n_wave" not in d and "resolving_power" in d:
+            d["n_wave"] = None
         return cls(**{k: v for k, v in d.items() if k in known})
 
     def save(self, path: Path) -> None:
@@ -395,6 +423,7 @@ class ModelConfig:
 
 #: Small preset used by ``ssm train --tiny`` and the test suite.
 TINY_CONFIG = dict(
+    n_wave=None,
     resolving_power=100.0,
     width=32,
     n_blocks=1,

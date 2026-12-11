@@ -37,8 +37,10 @@ Acceptance: 299/300 stars returned for a 300-star sample (one source is not in
 
 - [x] `ssm download-filters`: `astroquery.svo_fps.SvoFps` for each registered
       band, resampled onto the model grid.
-- [x] Model grid 3000–55000 Å, log-spaced (default R = 300); the red limit is
-      set by WISE W2 / IRAC I2 at 4.5–4.6 µm (curves out to 5.5 µm).
+- [x] Model grid 3000–54000 Å, 512 log-spaced points (R ≈ 177; `n_wave` is
+      configurable, and `resolving_power` is used if it is `None`).  The red limit
+      is set by WISE W2 / IRAC I2 at 4.5–4.6 µm (curves out to 5.5 µm; the cut at
+      5.4 µm removes < 1e-4 of their weight).  Was 874 points at R = 300 to 5.5 µm.
 - [x] Pivot wavelengths and characteristic widths stored with the curves.
 - [x] Band integration as a weighted sum with `logsumexp`.
 - [x] Unit test: a flat spectrum reproduces the analytic AB magnitude.

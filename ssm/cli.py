@@ -54,14 +54,28 @@ def cmd_prepare_priors(args):
     )
 
 
+def _grid_overrides(args) -> dict:
+    """``ModelConfig`` fields for the wavelength-grid flags that were given.
+
+    ``--resolving-power`` replaces the default point count; ``--n-wave`` then
+    wins over it if both are passed.
+    """
+    out = {}
+    if getattr(args, "lam_min", None) is not None:
+        out["lam_min"] = args.lam_min
+    if getattr(args, "lam_max", None) is not None:
+        out["lam_max"] = args.lam_max
+    if getattr(args, "resolving_power", None) is not None:
+        out.update(n_wave=None, resolving_power=args.resolving_power)
+    if getattr(args, "n_wave", None) is not None:
+        out["n_wave"] = args.n_wave
+    return out
+
+
 def cmd_download_filters(args):
     from .filters import build_band_set, load_band_set
 
-    grid = ModelConfig(
-        lam_min=args.lam_min,
-        lam_max=args.lam_max,
-        resolving_power=args.resolving_power,
-    ).wavelength_grid()
+    grid = ModelConfig(**_grid_overrides(args)).wavelength_grid()
     build_band_set(grid, registry.all_bands(), force=args.force)
     _write_filters_overview(load_band_set())
 
@@ -88,11 +102,7 @@ def cmd_xp_projection(args):
         probe_wavelengths,
     )
 
-    config_ = ModelConfig(
-        resolving_power=args.resolving_power
-        if args.resolving_power is not None
-        else ModelConfig().resolving_power
-    )
+    config_ = ModelConfig(**_grid_overrides(args))
     lam_model = model_wavelengths(config_)
     sampling = probe_wavelengths(lam_model)
 
@@ -299,8 +309,7 @@ def cmd_train(args):
         overrides["batch_size"] = args.batch_size
     if args.learning_rate is not None:
         overrides["learning_rate"] = args.learning_rate
-    if args.resolving_power is not None:
-        overrides["resolving_power"] = args.resolving_power
+    overrides.update(_grid_overrides(args))
     cfg = ModelConfig(**overrides)
     cfg.run_name = args.run_name
     if Path(FILTERS_PATH).exists() is False:
@@ -427,6 +436,23 @@ def cmd_smoke_test(args):
 # ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
+def _add_grid_flags(sp) -> None:
+    """The model wavelength grid, on every command that has to agree on it."""
+    sp.add_argument(
+        "--n-wave",
+        type=int,
+        default=None,
+        help="grid points, log-spaced over [lam-min, lam-max] "
+        f"(default {ModelConfig().n_wave}, R~177 over 0.3-5.4 um)",
+    )
+    sp.add_argument(
+        "--resolving-power",
+        type=float,
+        default=None,
+        help="use this R instead of the default point count; --n-wave wins if both",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ssm", description=__doc__)
     p.add_argument("-v", "--verbose", action="store_true")
@@ -447,9 +473,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_prepare_priors)
 
     sp = sub.add_parser("download-filters", help="download SVO filter curves")
-    sp.add_argument("--lam-min", type=float, default=3000.0)
-    sp.add_argument("--lam-max", type=float, default=55000.0)
-    sp.add_argument("--resolving-power", type=float, default=300.0)
+    sp.add_argument("--lam-min", type=float, default=None)
+    sp.add_argument("--lam-max", type=float, default=None)
+    _add_grid_flags(sp)
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_download_filters)
 
@@ -547,12 +573,7 @@ def build_parser() -> argparse.ArgumentParser:
         "xp-projection",
         help="build the BP/RP projection matrices from the ensemble mean",
     )
-    sp.add_argument(
-        "--resolving-power",
-        type=float,
-        default=None,
-        help="model R; must match the grid the network is evaluated on",
-    )
+    _add_grid_flags(sp)
     sp.add_argument(
         "--dry-run", action="store_true", help="print the plan and exit"
     )
@@ -604,7 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--epochs", type=int, default=None)
     sp.add_argument("--batch-size", type=int, default=None)
     sp.add_argument("--learning-rate", type=float, default=None)
-    sp.add_argument("--resolving-power", type=float, default=None)
+    _add_grid_flags(sp)
     sp.add_argument("--max-stars", type=int, default=None)
     sp.add_argument("--observations", default=None)
     sp.add_argument("--tiny", action="store_true")
