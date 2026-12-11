@@ -294,6 +294,12 @@ class ModelConfig:
     adam_amsgrad: bool = True
     grad_clip: float = 100.0
     weight_decay: float = 1.0e-5
+    #: ``"constant"`` or ``"cosine"``: linear warmup over ``lr_warmup_frac`` of the
+    #: run, then a cosine decay to ``lr_final_frac`` of ``learning_rate``.  The
+    #: calibration group follows the same multiplier.
+    lr_schedule: str = "constant"
+    lr_warmup_frac: float = 0.02
+    lr_final_frac: float = 0.01
     n_epochs: int = 200
     #: Stars per batch.  Sized for an A100 with a healthy buffer: the step holds
     #: ~41 kB per star (residuals, the 7-tangent Jacobian, XP whitening factors
@@ -359,7 +365,13 @@ class ModelConfig:
     #: ~3, i.e. a few per cent of the likelihood: enough to break ties in the
     #: directions the 40 bands leave free, not enough to reshape the fit.
     smooth_lambda_1: float = 1.0e-3
-    smooth_lambda_2: float = 1.0e-5
+    #: Raised from 1e-5 to 1e-4.  Measured on the frozen stage (4000 steps):
+    #: x1 leaves ringing in the 1.2-5.4 um gaps between bands (curvature rms 335,
+    #: peak-to-peak 2.9 in ln F); x10 cuts the optical roughness by 2.3x and the IR
+    #: by 1.5x at no cost in photometry; x100 smooths nearly everything but learns
+    #: the radius-log g dependence far too slowly (a log g = 1.55 giant stays ~100x
+    #: too faint at 4000 steps) and over-smooths the optical.
+    smooth_lambda_2: float = 1.0e-4
     #: ``theta_1`` penalizes the *dispersion* of the stellar-type gradient across
     #: the sample (std, not mean, so there is no reward for flattening the model),
     #: ``theta_2`` the rate at which that gradient changes with stellar type.

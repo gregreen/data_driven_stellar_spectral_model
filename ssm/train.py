@@ -321,18 +321,46 @@ def calibration_ramp(cfg: ModelConfig, n_steps: int):
     return schedule
 
 
+def lr_multiplier(cfg: ModelConfig, n_steps: int):
+    """Step -> factor on the learning rate: ``None`` for a constant rate.
+
+    ``"cosine"``: linear warmup from 0 over ``lr_warmup_frac`` of the run, then a
+    half-cosine down to ``lr_final_frac``.
+    """
+    if cfg.lr_schedule == "constant":
+        return None
+    if cfg.lr_schedule != "cosine":
+        raise ValueError(f"unknown lr_schedule {cfg.lr_schedule!r}")
+    warm = max(1.0, cfg.lr_warmup_frac * n_steps)
+    span = max(1.0, n_steps - warm)
+
+    def schedule(count):
+        count = jnp.asarray(count, dtype=jnp.float32)
+        t = jnp.clip((count - warm) / span, 0.0, 1.0)
+        decay = cfg.lr_final_frac + (1.0 - cfg.lr_final_frac) * 0.5 * (1.0 + jnp.cos(jnp.pi * t))
+        return jnp.where(count < warm, count / warm, decay)
+
+    return schedule
+
+
 def make_optimizer(cfg: ModelConfig, n_steps: int, gp: GlobalParams):
     """AdamW + AMSGrad, with the calibration in its own frozen/ramped group."""
+    mult = lr_multiplier(cfg, n_steps)
+
+    def rate(base):
+        """A float for a constant rate, a schedule otherwise."""
+        return base if mult is None else (lambda count: base * mult(count))
+
     adamw_amsgrad = lambda lr: optax.chain(  # noqa: E731 - reads better inline
         optax.scale_by_amsgrad(b1=0.9, b2=cfg.adam_beta_2),
         optax.add_decayed_weights(cfg.weight_decay),
         optax.scale_by_learning_rate(lr),
     )
     transforms = {
-        "model": adamw_amsgrad(cfg.learning_rate),
+        "model": adamw_amsgrad(rate(cfg.learning_rate)),
         "calib": optax.chain(
             optax.scale_by_amsgrad(b1=0.9, b2=cfg.adam_beta_2),
-            optax.scale_by_learning_rate(cfg.learning_rate * cfg.calib_lr_mult),
+            optax.scale_by_learning_rate(rate(cfg.learning_rate * cfg.calib_lr_mult)),
             optax.scale_by_schedule(calibration_ramp(cfg, n_steps)),
         ),
     }
@@ -456,10 +484,37 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
 # ---------------------------------------------------------------------------
 # Checkpointing
 # ---------------------------------------------------------------------------
+def _atomic_savez(path: Path, **arrays) -> None:
+    """``np.savez`` that never leaves a half-written file behind."""
+    path = Path(path)
+    tmp = path.with_name(path.stem + ".tmp.npz")
+    np.savez(tmp, **arrays)
+    tmp.replace(path)
+
+
 def save_global(path: Path, gp: GlobalParams) -> None:
     leaves, _ = jax.tree_util.tree_flatten(gp)
     arrays = {f"leaf_{i:03d}": np.asarray(leaf) for i, leaf in enumerate(leaves)}
-    np.savez(path, **arrays)
+    _atomic_savez(path, **arrays)
+
+
+def save_checkpoint(run_dir: Path, cfg, gp, u_all, obs, val_idx, grid, history) -> None:
+    """Everything a later run needs to warm-start from this one (``--init-from``).
+
+    Written at every progress step as well as at the end, so a run that dies after
+    hours still leaves its model behind.  (The optimizer state is not kept: a
+    warm start begins with a fresh one, which is what the stages do anyway.)
+    """
+    cfg.save(run_dir / "config.json")
+    save_global(run_dir / "params.npz", gp)
+    _atomic_savez(
+        run_dir / "latents.npz",
+        latent=np.asarray(u_all),
+        source_id=obs["source_id"],
+        validation=np.isin(np.arange(len(obs["source_id"])), val_idx),
+        wavelength=grid.lam,
+    )
+    progress.save_history(history, run_dir / "history.json")
 
 
 def load_global(
@@ -533,6 +588,20 @@ def calibrate_flux_scale(gp: GlobalParams, u_all, obs_all, bandset: BandSet, cfg
     )
 
 
+def validation_mask(source_id, fraction: float, seed: int = 0) -> np.ndarray:
+    """``True`` for the ~``fraction`` of stars held out, by a hash of the id.
+
+    SplitMix64 finalizer: a star's membership depends on its id and the seed only,
+    not on which other stars are in the table.
+    """
+    x = np.asarray(source_id).astype(np.uint64) + np.uint64(seed)
+    with np.errstate(over="ignore"):
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        x = x ^ (x >> np.uint64(31))
+    return (x >> np.uint64(11)).astype(np.float64) / float(1 << 53) < fraction
+
+
 def _warm_start(run_dir: Path, gp, latent, source_id, cfg, bandset, grid):
     """Parameters (and, where the ids match, per-star latents) of an earlier run."""
     gp = load_global(run_dir / "params.npz", cfg, bandset, grid)
@@ -603,10 +672,15 @@ def train(
             )
     else:
         pool = np.arange(n_star)
-    order = rng.permutation(pool)
-    n_val = max(1, int(cfg.validation_fraction * len(pool))) if len(pool) > 1 else 0
-    val_idx = np.sort(order[:n_val])
-    train_idx = np.sort(order[n_val:])
+    # Validation by star, from a hash of its id: the same stars are held out in
+    # every stage and every run, whatever pool the stage trains on.  (A random
+    # split of the pool would let stage 2 validate on stars that stages 1 and 1.5
+    # trained on.)
+    held_out = validation_mask(obs["source_id"], cfg.validation_fraction, cfg.seed)
+    val_idx = pool[held_out[pool]]
+    train_idx = pool[~held_out[pool]]
+    if len(val_idx) == 0 and len(pool) > 1:  # a tiny sample: keep one to validate on
+        val_idx, train_idx = pool[:1], pool[1:]
 
     # The filter bank fixes the model grid: the network emits one number per
     # band-integration bin, so the two must not drift apart.
@@ -756,7 +830,7 @@ def train(
             )
 
             if step_count % progress_every == 0:
-                progress.save_history(history, run_dir / "history.json")
+                save_checkpoint(run_dir, cfg, gp, u_all, obs, val_idx, grid, history)
                 progress.progress_figure(
                     history,
                     gp,
@@ -775,16 +849,7 @@ def train(
 
     if n_rejected:
         log.warning("%d of %d steps were refused as non-finite", n_rejected, step_count)
-    cfg.save(run_dir / "config.json")
-    save_global(run_dir / "params.npz", gp)
-    np.savez(
-        run_dir / "latents.npz",
-        latent=np.asarray(u_all),
-        source_id=obs["source_id"],
-        validation=np.isin(np.arange(n_star), val_idx),
-        wavelength=grid.lam,
-    )
-    progress.save_history(history, run_dir / "history.json")
+    save_checkpoint(run_dir, cfg, gp, u_all, obs, val_idx, grid, history)
     progress.progress_figure(
         history,
         gp,

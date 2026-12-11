@@ -613,6 +613,14 @@ $\sigma_{T_\mathrm{eff}} < 200$ K, $\sigma_{[\mathrm{Fe/H}]},\sigma_{\log g} < 0
 $\varpi/\sigma_\varpi > 10$ with a clean RUWE, and a dust-map prior.  Each stage
 starts from the previous one with `--init-from models/<run>`.
 
+The whole chain runs with `scripts/train_pipeline.py --prefix <name> --observations
+<file> --epochs <frozen> <latent> <full>`: three runs (`<name>_s1`, `_s15`, `_s2`), each
+warm-started from the last, with a warmup + cosine learning-rate schedule per stage
+(`lr_schedule="cosine"`) and a checkpoint (`params.npz`, `latents.npz`,
+`history.json`, written atomically) at every progress step.  The validation split is
+a hash of the star's id, so the same stars are held out in every stage.  The
+curvature penalty `smooth_lambda_2` is 1e-4 (see the note in `ModelConfig`).
+
 ### Progress figures
 
 Every `progress_every` steps (and at the end) the run directory gets two figures:
