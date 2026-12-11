@@ -43,6 +43,7 @@ from .filters import BandSet, load_band_set
 from .latent import solve_batch, star_deviance_parts
 from .model import GlobalParams, init_global, initial_latent, intrinsic_ln_f
 from .network import l2_penalty
+from .star_panels import StarPanels, select_stars
 from .subset import high_quality
 
 log = logging.getLogger(__name__)
@@ -665,6 +666,15 @@ def train(
             totals["loss"] += w * float(vloss)
         return {**totals, "u_all": u_all}
 
+    # Six fixed bright stars, drawn at every progress figure.  Their XP inversions
+    # are solved here, once; a failure only costs the panels.
+    try:
+        panels = StarPanels(obs, bandset, cfg, select_stars(obs, seed=cfg.seed))
+        log.info("star panels: %s", [int(i) for i in panels.source_id])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("no star panels: %s", exc)
+        panels = None
+
     history: List[Dict[str, float]] = []
     log.info(
         "training %d stars (%d validation) on %d bands for %d epochs",
@@ -754,6 +764,11 @@ def train(
                     penalty_groups=PENALTY_GROUPS,
                     title=f"{run_name} - step {step_count}/{n_steps}",
                 )
+                if panels is not None:
+                    panels.draw(
+                        gp, u_all, run_dir / f"stars_{step_count:06d}.png",
+                        title=f"{run_name} - step {step_count}/{n_steps}",
+                    )
     bar.close()
 
     if n_rejected:
@@ -777,6 +792,11 @@ def train(
         penalty_groups=PENALTY_GROUPS,
         title=f"{run_name} - final ({step_count} steps)",
     )
+    if panels is not None:
+        panels.draw(
+            gp, u_all, run_dir / "stars.png",
+            title=f"{run_name} - final ({step_count} steps)",
+        )
 
     log.info("wrote %s", run_dir)
     return run_dir

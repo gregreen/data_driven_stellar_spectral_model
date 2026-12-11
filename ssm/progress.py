@@ -1,4 +1,4 @@
-"""Training progress: the metrics history and the four-panel progress figure.
+"""Training progress: the metrics history and the six-panel progress figure.
 
 Two things live here, both called from the training loop while it runs:
 
@@ -17,13 +17,18 @@ top right        the same for the second half of the run so far, both axes
                  linear, so a fall from 0.62 to 0.58 is visible instead of
                  hidden under the first epoch's drop.  Training and
                  validation are overlaid: the gap is the overfitting signal.
+top far right    which observable is driving the fit?  The mean deviance of
+                 each observable (photometry, XP BP, XP RP, parallax, priors)
+                 over the stars that have it.
 bottom left      do the model spectra look like stars?  Eight temperatures
                  along the main sequence, solar composition.
-bottom right     does metallicity do the right thing?  Seven [Fe/H] relative
+bottom middle    does metallicity do the right thing?  Seven [Fe/H] relative
                  to the solar-abundance spectrum.
+bottom right     what extinction curve has the model learned?  ``R(lambda|xi)``
+                 for nine values of ``xi``, against CCM89.
 ===============  ==========================================================
 
-Both spectra panels share the ``x = a - b / lambda**c`` axis used by the survey
+All three bottom panels share the ``x = a - b / lambda**c`` axis used by the survey
 overview figures, so the blue end — where the flux actually carries the
 temperature and metallicity information — is not crushed into a corner.
 """
@@ -44,6 +49,19 @@ SPECTRUM_TEFF = tuple(np.geomspace(3000.0, 20000.0, 8).round(0))
 
 #: Metallicities for the ratio panel.
 SPECTRUM_FEH = tuple(np.linspace(-2.5, 0.5, 7))
+
+#: Values of ``xi`` for the extinction-curve panel.  The prior is ``N(0, 1)``, so
+#: this spans four prior standard deviations.
+EXTINCTION_XI = tuple(np.linspace(-2.0, 2.0, 9))
+
+#: Observable deviances in the history, with the colour each is drawn in.
+DEVIANCE_SERIES = (
+    ("dev_xp_bp", "XP BP", "#1f5fbf"),
+    ("dev_xp_rp", "XP RP", "#c02020"),
+    ("dev_photometry", "photometry", "k"),
+    ("dev_parallax", "parallax", "tab:green"),
+    ("dev_prior", "priors", "tab:orange"),
+)
 
 #: Solar-like reference for both panels.
 TEFF_SOLAR = 5772.0
@@ -251,6 +269,76 @@ def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
     ).ax.tick_params(labelsize=7)
 
 
+def _panel_deviances(ax, history) -> None:
+    """Mean ``-2 ln L`` of each observable, over the stars that have it."""
+    steps = _series(history, "step")
+    drawn = False
+    for key, label, colour in DEVIANCE_SERIES:
+        values = _series(history, key)
+        # A log axis cannot show zero, and a held-fixed quantity (the parallax
+        # distance in the frozen stage) sits at ~1e-11; both would flatten the rest.
+        values = np.where(values > 1.0e-2, values, np.nan)
+        if np.isfinite(values).any():
+            ax.plot(steps, values, lw=0.9, color=colour, label=label)
+            drawn = True
+    if drawn:
+        ax.set_yscale("log")
+        ax.legend(fontsize=6, ncol=2, loc="best")
+    else:
+        ax.text(0.5, 0.5, "no per-observable history", ha="center", va="center",
+                transform=ax.transAxes, fontsize=8)
+    ax.set_xlabel("step", fontsize=8)
+    ax.set_ylabel(r"mean $-2\ln L$ per star with the observable", fontsize=8)
+    ax.set_title("deviance by observable", fontsize=9)
+    ax.tick_params(labelsize=7)
+    ax.grid(alpha=0.2, which="both", lw=0.4)
+
+
+def _extinction_panel(fig, ax, gp, bandset) -> None:
+    """``R(lambda | xi)`` for nine values of ``xi``, with CCM89 for reference."""
+    import jax.numpy as jnp
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+
+    from .config import EXTINCTION_REF_WAVELENGTH
+    from .diagnostics import _wavelength_axis
+    from .extinction import ccm89_a_over_ebv, extinction_ratio
+
+    lam = np.asarray(bandset.lam, dtype=float)
+    lam_um = lam / 1.0e4
+    xis = np.asarray(EXTINCTION_XI, dtype=float)
+    ratio = np.asarray(
+        extinction_ratio(
+            gp.ln_r0, gp.dln_r, jnp.asarray(xis, dtype=jnp.float32),
+            jnp.asarray(lam, dtype=jnp.float32),
+        ),
+        dtype=float,
+    )
+
+    norm = Normalize(vmin=xis.min(), vmax=xis.max())
+    cmap = _plt().get_cmap("coolwarm_r")
+    for xi, r in zip(xis, ratio):
+        ax.plot(lam_um, r, lw=1.0, color=cmap(norm(xi)))
+
+    ccm = ccm89_a_over_ebv(lam, rv=3.1)
+    ccm = ccm / np.interp(EXTINCTION_REF_WAVELENGTH, lam, ccm)
+    ax.plot(lam_um, ccm, lw=0.9, ls="--", color="k", label=r"CCM89, $R_V=3.1$")
+    ax.axhline(1.0, lw=0.5, color="0.5")
+
+    _wavelength_axis(ax, float(lam_um.min()), float(lam_um.max()))
+    ax.set_yscale("log")
+    ax.set_ylabel(r"$R(\lambda\,|\,\xi) = A(\lambda)/A(5500\,\mathrm{\AA})$", fontsize=8)
+    ax.set_xlabel(r"wavelength [$\mathrm{\mu}$m]", fontsize=8)
+    ax.set_title(r"extinction curve", fontsize=8)
+    ax.tick_params(labelsize=7)
+    ax.grid(alpha=0.2, which="both", lw=0.4)
+    ax.legend(fontsize=6, loc="upper right")
+    fig.colorbar(
+        ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation="horizontal",
+        pad=0.10, fraction=0.07, label=r"$\xi$",
+    ).ax.tick_params(labelsize=7)
+
+
 def progress_figure(
     history: List[Dict[str, float]],
     gp,
@@ -261,14 +349,14 @@ def progress_figure(
     penalty_groups: Sequence[str],
     title: str = "",
 ) -> Optional[Path]:
-    """Draw and save the four-panel progress figure.  Never raises."""
+    """Draw and save the six-panel progress figure.  Never raises."""
     try:
         plt = _plt()
         # Taller, with the extra height given to the spectrum panels: the top row
         # is two loss curves that need only a few inches, while the bottom row is
         # where the model's shape is actually judged.
         fig, axes = plt.subplots(
-            2, 2, figsize=(13, 11), gridspec_kw={"height_ratios": [1.0, 1.7]}
+            2, 3, figsize=(19, 11), gridspec_kw={"height_ratios": [1.0, 1.7]}
         )
 
         ax, other = _panel_loss(axes[0, 0], history, penalty_groups, linear_penalty=False)
@@ -284,7 +372,10 @@ def progress_figure(
         )
         ax.set_title(f"second half so far (step >= {half:.0f})", fontsize=9)
 
+        _panel_deviances(axes[0, 2], history)
+
         _spectrum_panels(fig, 2, 2, (axes[1, 0], axes[1, 1]), gp, cfg, bandset)
+        _extinction_panel(fig, axes[1, 2], gp, bandset)
 
         if title:
             fig.suptitle(title, fontsize=10)

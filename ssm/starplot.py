@@ -292,12 +292,29 @@ def _unpack_factor(packed, n_coeff: int):
     return zeros.at[jnp.asarray(rows), jnp.asarray(cols)].set(jnp.asarray(packed))
 
 
+def _x64():
+    """Context manager: double precision **inside the block only**.
+
+    The matrices are tiny so the GPU cost is nil, and float32 would give up most
+    of the dynamic range that the whitening needs.  It must not be a global
+    switch: this module is also called from inside the training loop (the star
+    panels), and flipping ``jax_enable_x64`` there would silently turn the whole
+    run into float64.
+    """
+    import jax
+
+    if hasattr(jax, "enable_x64"):
+        return jax.enable_x64(True)
+    from jax.experimental import enable_x64  # older JAX
+
+    return enable_x64()
+
+
 def _jitted_solver():
     """The reconstruction kernel, compiled once and reused.
 
-    Double precision is enabled for the duration of the process: the matrices are
-    tiny so the GPU cost is nil, and float32 would give up most of the dynamic
-    range that the whitening needs.
+    It is traced and called under :func:`_x64`, so it is a double-precision
+    kernel whatever the rest of the process is doing.
     """
     global _SOLVER
     if _SOLVER is not None:
@@ -305,8 +322,6 @@ def _jitted_solver():
 
     import jax
     import jax.numpy as jnp
-
-    jax.config.update("jax_enable_x64", True)
 
     @jax.jit
     def solve(coefficients, packed, matrix, offset, curvature, slope_op, eps, nu,
@@ -495,23 +510,24 @@ def reconstruct(
     import jax.numpy as jnp
 
     solve = _jitted_solver()
-    flux, sigma, n_eff, chi2, used = solve(
-        jnp.asarray(coefficients, dtype=jnp.float64),
-        jnp.asarray(packed_cholesky, dtype=jnp.float64),
-        jnp.asarray(matrix, dtype=jnp.float64),
-        jnp.asarray(offset, dtype=jnp.float64),
-        jnp.asarray(_second_difference(n_points), dtype=jnp.float64),
-        jnp.asarray(_first_difference(n_points), dtype=jnp.float64),
-        jnp.asarray(float(eps), dtype=jnp.float64),
-        jnp.asarray(float(slope), dtype=jnp.float64),
-        jnp.asarray(_JITTER, dtype=jnp.float64),
-        jnp.asarray(_JITTER_ABS, dtype=jnp.float64),
-    )
-    flux = np.asarray(flux)
-    sigma = np.asarray(sigma)
-    chi2 = float(chi2)
-    n_eff = float(n_eff)
-    iterations = int(used)
+    with _x64():
+        flux, sigma, n_eff, chi2, used = solve(
+            jnp.asarray(coefficients, dtype=jnp.float64),
+            jnp.asarray(packed_cholesky, dtype=jnp.float64),
+            jnp.asarray(matrix, dtype=jnp.float64),
+            jnp.asarray(offset, dtype=jnp.float64),
+            jnp.asarray(_second_difference(n_points), dtype=jnp.float64),
+            jnp.asarray(_first_difference(n_points), dtype=jnp.float64),
+            jnp.asarray(float(eps), dtype=jnp.float64),
+            jnp.asarray(float(slope), dtype=jnp.float64),
+            jnp.asarray(_JITTER, dtype=jnp.float64),
+            jnp.asarray(_JITTER_ABS, dtype=jnp.float64),
+        )
+        flux = np.asarray(flux)
+        sigma = np.asarray(sigma)
+        chi2 = float(chi2)
+        n_eff = float(n_eff)
+        iterations = int(used)
 
     failed = not np.all(np.isfinite(flux)) or chi2 > 1.0e4
     if failed:
