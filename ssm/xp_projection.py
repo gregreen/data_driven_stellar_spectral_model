@@ -1,19 +1,32 @@
-"""The Gaia XP projection matrices, built with a Cartesian basis probe.
+"""The Gaia XP projection matrices, taken from the instrument-model ensemble.
 
 What the operator is
 --------------------
-``gaiaxpy.simulator.simulate`` maps a sampled energy-flux spectrum ``f`` (in
-W m^-2 nm^-1) to the DR4 BP/RP coefficient vector ``c``.  Measured on real
-spectra (see ``scripts/check_simulator_linearity.py``) the map is **affine**::
+Gaia's DR4 external calibration does not deliver a single projection: it
+delivers an **ensemble** of instrument models, and ``gaiaxpy`` bundles 1000 MCMC
+draws of it per photometer.  :mod:`ssm.gaia_ensemble` reads them directly, and
+the operator built here is their **mean**:
 
-    S(f) = P f + b,    |b| ~ 1 coefficient unit
+    P = M_bar @ T
 
-with ``P`` linear to ~1e-9 relative.  ``b`` is about 1e-8 of the coefficient
-vector of a G=15 star, so it is negligible and is absorbed by the
-per-instrument zero point in ``GlobalParams``.  What the model needs is ``P``,
-obtained by probing Cartesian basis vectors::
+where ``M_bar`` is the mean of the per-member maps from rebinned photon flux to
+coefficients, and ``T`` is the transport that takes an energy-flux density on
+our grid to that photon flux.  The map is exactly linear -- the affine constant
+that ``gaiaxpy.simulator.simulate`` appears to add is its DR4 output correction,
+which the archive's coefficients never received (see
+``ModelConfig.xp_use_offset``) and which is therefore not part of the projection.
 
-    P e_j = S(e_j) - S(0)
+The stored ``offset`` is consequently zero; it is kept so the tuple shape and the
+cache layout do not change.
+
+Until this revision the operator was obtained by probing ``simulate`` with
+Cartesian basis vectors, ``P e_j = S(e_j) - S(0)``, which recovers the same mean
+-- the two agree to ~1e-15 relative (see
+``tests/test_xp_projection.py::test_ensemble_mean_matches_the_probe``).  The
+probe survives here for exactly that check, because it is the only thing that
+exercises GaiaXPy's public entry point end to end.  It is no longer how the
+operator is built: reading ``XpEngine.kern`` is one pass instead of hundreds of
+simulator calls, and it exposes the individual members, which the probe cannot.
 
 The probe grid
 --------------
@@ -23,14 +36,12 @@ therefore model grid points and the matrix multiplies the model flux vector
 directly, with no resampling step inside the likelihood.  Columns outside the
 instrument range, where the BP/RP response vanishes, are stored as zeros so that
 ``P`` has exactly one column per model grid point.
-
-The scaling of the probe does not matter (``P`` is linear).  A unit basis vector
-sits in the faintest magnitude bin of the bundled correction; differencing
-against ``S(0)``, measured at the same brightness, removes that bin's offset.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from pathlib import Path
@@ -38,6 +49,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import gaia_ensemble
 from .config import DATA_DIR, ModelConfig
 
 log = logging.getLogger(__name__)
@@ -48,10 +60,19 @@ XP_INPUT_RANGE_NM = (300.0, 1200.0)
 #: Coefficients per band, as delivered by the archive and by the simulator.
 XP_N_COEFFICIENTS = {"bp": 51, "rp": 55}
 
+#: Each instrument's own validity range (nm), and the number of points its
+#: spectrum is reconstructed on.  The operator is probed on exactly these
+#: wavelengths, so its columns *are* the wavelengths the plot draws and nothing
+#: is ever resampled: interpolating ``P`` changes the integral, because its
+#: columns are basis-function responses that oscillate on the grid scale.
+XP_GRID_NM = {"bp": (330.0, 680.0), "rp": (640.0, 1050.0)}
+XP_N_POINTS = 128
+
 #: Where the matrices live. ``observables.gaia_xp`` reads ``P_<band>.npy`` from
 #: the same directory, so a rebuilt probe is picked up without a code change.
 XP_DIR = DATA_DIR / "gaia_xp"
-
+#: Generated operators, keyed by the request that produced them.
+OPERATOR_CACHE_DIR = XP_DIR / "operators"
 #: Basis vectors per ``simulate`` call.  Every call reloads the instrument
 #: ensemble, so a very small chunk costs more than it saves.
 CHUNK_SIZE = 100
@@ -122,8 +143,15 @@ def probe_matrices(
 ) -> Dict[str, np.ndarray]:
     """Probe ``sampling`` with Cartesian basis vectors, plus the zero spectrum.
 
+    **Verification only.**  The operator itself comes from
+    :func:`ssm.gaia_ensemble.mean_operator`; this exists to check that against
+    GaiaXPy's public simulator, and it is the only place the public entry point
+    is exercised end to end.  It cost hundreds of simulator calls, which is why
+    it is no longer the production path.
+
     Returns ``{'bp', 'rp', 'bp_offset', 'rp_offset'}``: column ``j`` of ``bp`` is
-    ``S(e_j) - S(0)``, and ``bp_offset`` is ``S(0)`` itself.
+    ``S(e_j) - S(0)``, and ``bp_offset`` is ``S(0)`` itself -- the simulator's
+    output correction, which the ensemble mean does not contain.
 
     Each chunk of basis vectors is cached in ``cache_dir``, so an interrupted
     build resumes instead of starting over; ``force`` ignores the cache.
@@ -190,6 +218,181 @@ def probe_matrices(
     return {**matrices, **offsets}
 
 
+def operator_grid(kind: str, n_points: int = XP_N_POINTS) -> np.ndarray:
+    """The wavelengths (nm) one instrument's spectrum is reconstructed on."""
+    lo, hi = XP_GRID_NM[kind]
+    return np.linspace(lo, hi, n_points)
+
+
+def build_operator(
+    kind: str,
+    *,
+    n_points: int = XP_N_POINTS,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(matrix, offset, wavelength_angstrom)`` for one instrument.
+
+    The operator is the ensemble mean, evaluated on the instrument's own range at
+    exactly ``n_points`` wavelengths, which are returned with it so the caller
+    inverts the same grid it evaluates.  Nothing is resampled.
+
+    The affine constant is zero: the ensemble map is exactly linear, and the
+    constant that the simulator adds belongs to its output correction rather than
+    to the projection.
+    """
+    sampling = operator_grid(kind, n_points)
+    matrix = np.asarray(gaia_ensemble.mean_operator(kind, sampling), dtype=float)
+
+    expected = XP_N_COEFFICIENTS[kind]
+    if matrix.shape != (expected, n_points):
+        raise ValueError(
+            f"the {kind.upper()} ensemble returned {matrix.shape}, expected "
+            f"({expected}, {n_points}); is the simulator delivering DR4 coefficients?"
+        )
+    offset = np.zeros(expected, dtype=float)
+    return matrix, offset, sampling * 10.0
+
+
+
+def operator_signature(kind: str, n_points: int = XP_N_POINTS) -> Dict[str, object]:
+    """Everything that determines an operator, and nothing else.
+
+    Two requests with equal signatures must produce the same matrix; that is what
+    makes a cache safe.  The identity of the instrument-model ensemble is
+    included -- GaiaXPy version plus a digest of the Avro file -- because a
+    different calibration release is a different instrument.
+    """
+    if kind not in XP_GRID_NM:
+        raise KeyError(f"unknown instrument {kind!r}; expected one of {sorted(XP_GRID_NM)}")
+    lo, hi = XP_GRID_NM[kind]
+    return {
+        "kind": kind,
+        "n_points": int(n_points),
+        "grid_nm": [float(lo), float(hi)],
+        "coefficients": int(XP_N_COEFFICIENTS[kind]),
+        "ensemble": gaia_ensemble.ensemble_signature(kind),
+    }
+
+
+def _signature_hash(signature: Dict[str, object]) -> str:
+    """A short, stable digest of a signature, used in the cache filename."""
+    payload = json.dumps(signature, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _content_hash(
+    matrix: np.ndarray, offset: np.ndarray, sampling: np.ndarray
+) -> str:
+    """Digest of the stored numbers, so the file cannot be edited undetected.
+
+    The request hash in the filename proves the file was *named* for this
+    request; it says nothing about the numbers inside.  This one is taken over
+    the raw little-endian float64 bytes and their shapes, so a truncated,
+    overwritten or hand-edited array is rejected rather than silently used.
+    """
+    digest = hashlib.sha256()
+    for array in (matrix, offset, sampling):
+        contiguous = np.ascontiguousarray(array, dtype="<f8")
+        digest.update(str(contiguous.shape).encode("ascii"))
+        digest.update(contiguous.tobytes())
+    return digest.hexdigest()
+
+
+def _cache_matches(
+    data, signature: Dict[str, object], digest: str, n_points: int
+) -> bool:
+    """Check the stored arrays against the request, not merely the filename.
+
+    A filename can be stale, truncated, overwritten or hand-copied; the arrays
+    cannot lie.  Everything that the operator's meaning depends on is compared:
+    the instrument, the number of rows and columns, the axis the columns are
+    sampled on, and the hash of the full signature.
+    """
+    kind = str(signature["kind"])
+    expected_rows = int(signature["coefficients"])
+    try:
+        if str(data["request_hash"]) != digest:
+            return False
+        if str(data["kind"]) != kind:
+            return False
+        if int(data["n_points"]) != int(n_points):
+            return False
+        matrix = np.asarray(data["matrix"])
+        offset = np.asarray(data["offset"])
+        sampling = np.asarray(data["wavelength_nm"], dtype=float)
+    except (KeyError, ValueError, TypeError):
+        return False
+
+    if matrix.shape != (expected_rows, int(n_points)):
+        return False
+    if offset.shape != (expected_rows,):
+        return False
+    expected = operator_grid(kind, n_points)
+    if sampling.shape != expected.shape:
+        return False
+    if not np.allclose(sampling, expected, rtol=0.0, atol=1e-9):
+        return False
+    # Finally the numbers themselves.  A missing record is treated as a
+    # mismatch, so files written before this check are rebuilt once.
+    stored_content = str(data["content_hash"]) if "content_hash" in data.files else ""
+    return _content_hash(matrix, offset, sampling) == stored_content
+
+
+def build_or_load_operator(
+    kind: str,
+    *,
+    n_points: int = XP_N_POINTS,
+    cache_dir: Optional[Path] = None,
+    force: bool = False,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """This instrument's operator, from the cache when it verifiably matches.
+
+    The cache is keyed by a hash of :func:`operator_signature` -- instrument,
+    grid size, grid range, coefficient count and simulator version -- so a
+    request that differs in any respect gets a different file and cannot pick up
+    the wrong matrix.  On a hit the stored arrays are *also* checked against the
+    request (see :func:`_cache_matches`); on any mismatch the operator is rebuilt
+    and the file replaced.  ``force`` rebuilds unconditionally.
+
+    Returns ``(matrix, offset, wavelength_angstrom)``.
+    """
+    cache_dir = Path(cache_dir) if cache_dir is not None else OPERATOR_CACHE_DIR
+    signature = operator_signature(kind, n_points)
+    digest = _signature_hash(signature)
+    path = cache_dir / f"operator_{kind}_{int(n_points)}_{digest}.npz"
+
+    if path.exists() and not force:
+        try:
+            with np.load(path) as data:
+                if _cache_matches(data, signature, digest, n_points):
+                    log.info("operator %s loaded from %s", kind, path)
+                    return (
+                        np.array(data["matrix"], dtype=float),
+                        np.array(data["offset"], dtype=float),
+                        np.asarray(data["wavelength_nm"], dtype=float) * 10.0,
+                    )
+            log.warning("cached operator %s does not match this request; rebuilding", path)
+        except (OSError, ValueError, KeyError) as exc:
+            log.warning("cached operator %s is unusable (%s); rebuilding", path, exc)
+
+    matrix, offset, wavelength_angstrom = build_operator(kind, n_points=n_points)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    sampling = wavelength_angstrom / 10.0
+    np.savez(
+        path,
+        matrix=matrix,
+        offset=offset,
+        wavelength_nm=sampling,
+        kind=kind,
+        n_points=np.int64(n_points),
+        request_hash=digest,
+        content_hash=_content_hash(matrix, offset, sampling),
+        signature=json.dumps(signature, sort_keys=True),
+        created_utc=np.array(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+    )
+    log.info("operator %s written to %s", kind, path)
+    return matrix, offset, wavelength_angstrom
+
+
 # ---------------------------------------------------------------------------
 # Building and loading
 # ---------------------------------------------------------------------------
@@ -197,38 +400,39 @@ def build_projection(
     out: Optional[Path] = None,
     *,
     config: Optional[ModelConfig] = None,
-    chunk_size: int = CHUNK_SIZE,
-    force: bool = False,
     max_columns: Optional[int] = None,
 ) -> Path:
-    """Probe the simulator and write ``projection.npz`` plus ``P_<band>.npy``.
+    """Write ``projection.npz`` plus ``P_<band>.npy`` from the ensemble mean.
 
     ``P_<band>.npy`` has one column per *model* grid point, zeros outside the
     instrument window.  That is the layout ``observables.gaia_xp`` already
-    loads, so the probability needs a data file rather than a code change.
+    loads, so the likelihood needs a data file rather than a code change.
+
+    The affine constants stored alongside are zero, for the reason given in
+    :func:`build_operator`.
     """
     config = config or ModelConfig()
     lam_model = model_wavelengths(config)
     start, stop = probe_slice(lam_model)
     sampling = probe_wavelengths(lam_model)
+    if max_columns is not None:
+        sampling = sampling[:max_columns]
     out = Path(out) if out is not None else XP_DIR / "projection.npz"
     out.parent.mkdir(parents=True, exist_ok=True)
 
     log.info(
-        "probing %d of %d model grid points, %.0f-%.0f nm",
+        "taking the ensemble mean on %d of %d model grid points, %.0f-%.0f nm",
         len(sampling), len(lam_model), sampling[0], sampling[-1],
     )
     started = time.time()
-    probed = probe_matrices(
-        sampling,
-        chunk_size=chunk_size,
-        cache_dir=out.parent / "probe_cache",
-        force=force,
-        max_columns=max_columns,
-    )
+    probed = {
+        band: gaia_ensemble.mean_operator(band, sampling) for band in ("bp", "rp")
+    }
+    for band in ("bp", "rp"):
+        probed[f"{band}_offset"] = np.zeros(probed[band].shape[0], dtype=float)
     n_probe = probed["bp"].shape[1]
     stop = start + n_probe
-    log.info("probing took %.1f s", time.time() - started)
+    log.info("ensemble mean took %.1f s", time.time() - started)
 
     np.savez(
         out,

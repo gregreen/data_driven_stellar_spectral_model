@@ -81,7 +81,7 @@ def cmd_plot_filters(args):
 
 
 def cmd_xp_projection(args):
-    """Build the BP/RP projection matrices with a Cartesian basis probe."""
+    """Build the BP/RP projection matrices from the instrument-model ensemble."""
     from .xp_projection import (
         build_projection,
         model_wavelengths,
@@ -95,23 +95,18 @@ def cmd_xp_projection(args):
     )
     lam_model = model_wavelengths(config_)
     sampling = probe_wavelengths(lam_model)
-    chunks = -(-len(sampling) // args.chunk_size)
 
     if args.dry_run:
         print(f"model grid   : {len(lam_model)} points, 1 column per point")
         print(
             f"probe window : {sampling[0]:.1f}-{sampling[-1]:.1f} nm, "
-            f"{len(sampling)} basis vectors (+ the zero spectrum)"
+            f"{len(sampling)} columns"
         )
-        print(f"calls        : {chunks} x simulate(chunk_size={args.chunk_size})")
+        print("source       : mean of the DR4 instrument-model ensemble")
         print("writes       : data/gaia_xp/{projection.npz,P_bp.npy,P_rp.npy}")
         return
 
-    path = build_projection(
-        config=config_,
-        chunk_size=args.chunk_size,
-        force=args.force,
-    )
+    path = build_projection(config=config_)
     print(f"wrote {path}")
 
 
@@ -550,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser(
         "xp-projection",
-        help="build the BP/RP projection matrices with a Cartesian basis probe",
+        help="build the BP/RP projection matrices from the ensemble mean",
     )
     sp.add_argument(
         "--resolving-power",
@@ -559,15 +554,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="model R; must match the grid the network is evaluated on",
     )
     sp.add_argument(
-        "--chunk-size",
-        type=int,
-        default=100,
-        help="basis vectors per simulator call",
+        "--dry-run", action="store_true", help="print the plan and exit"
     )
-    sp.add_argument(
-        "--dry-run", action="store_true", help="print the probe plan and exit"
-    )
-    sp.add_argument("--force", action="store_true", help="ignore the probe cache")
     sp.set_defaults(func=cmd_xp_projection)
 
     sp = sub.add_parser("prepare", help="download and crossmatch one survey")

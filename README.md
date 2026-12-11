@@ -293,8 +293,15 @@ own wavelength grid, giving one column per model grid point:
   Measured agreement: 5.8e-9 to 9.1e-9 for every family, and the leftover is the
   same constant vector in each case.
 
-`data/gaia_xp/projection.npz` keeps the probe grids, matrices and offsets;
-`P_bp.npy`/`P_rp.npy` are the matrices in the layout the observable loads.
+`data/gaia_xp/projection.npz` keeps the grids and matrices;
+`P_bp.npy`/`P_rp.npy` are the matrices in the layout the observable loads.  Both
+are the **mean of the DR4 instrument-model ensemble**, read straight out of
+GaiaXPy (1000 members per photometer) rather than probed through `simulate`; the
+stored offsets are therefore zero, because the mean map is exactly linear.  The
+Cartesian-basis probe is retained only as the test that pins the two together
+(`test_ensemble_mean_matches_the_probe`), where they agree to 1e-15 relative.
+See `notes/xp_operator_ensemble.md` for the ensemble itself and what it implies
+for the error budget.
 
 ## Data flow
 

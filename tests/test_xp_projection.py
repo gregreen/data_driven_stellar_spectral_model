@@ -24,6 +24,7 @@ import pytest
 from ssm.config import ModelConfig
 from ssm.observables.gaia_xp import PROJECTION_DIR
 from ssm.xp_projection import (
+    XP_GRID_NM,
     XP_INPUT_RANGE_NM,
     load_projection,
     model_wavelengths,
@@ -103,6 +104,35 @@ def test_the_response_vanishes_outside_the_instrument_range():
 # ---------------------------------------------------------------------------
 # The affine model against the simulator
 # ---------------------------------------------------------------------------
+@pytest.mark.slow
+@pytest.mark.parametrize("band", ["bp", "rp"])
+def test_ensemble_mean_matches_the_probe(band):
+    """The operator comes from the ensemble mean; the probe must agree with it.
+
+    The probe learns an *affine* map, ``S(f) = P f + b``, so only the linear part
+    is comparable.  ``b`` is the simulator's DR4 output correction, which the
+    ensemble map does not contain and which the archive's coefficients never
+    received, so the stored operator is deliberately offset-free.
+
+    This is the check that keeps ``ssm.gaia_ensemble`` honest: it is the only
+    test that exercises GaiaXPy's public simulator and compares it with the
+    private kernel read, on the same wavelengths.
+    """
+    pytest.importorskip("gaiaxpy.simulator")
+    from ssm.xp_projection import build_operator, probe_matrices
+
+    # A handful of columns spanning the band: one simulator call, and the
+    # comparison covers the whole response rather than only its blue end.
+    sampling = np.linspace(*XP_GRID_NM[band], 7)
+    probed = probe_matrices(sampling)[band]
+    matrix, offset, lam_angstrom = build_operator(band, n_points=len(sampling))
+
+    assert np.allclose(lam_angstrom, sampling * 10.0)
+    assert np.all(offset == 0.0), "the ensemble map is exactly linear"
+    deviation = np.linalg.norm(matrix - probed) / np.linalg.norm(probed)
+    assert deviation < 1e-10, f"{band}: ensemble mean differs from the probe"
+
+
 def random_spectra(count: int, seed: int = 0):
     """Positive spectra on the probe grid, W m^-2 nm^-1, spanning G ~ 13-18.
 
@@ -156,16 +186,24 @@ def test_affine_model_reproduces_simulate_on_random_spectra(seed):
     spectra.append(spectra[0] + spectra[1])
 
     simulated = _simulate(spectra, sampling)
+    # The stored operator is purely linear.  The constant that ``simulate`` adds
+    # is its DR4 output correction, so it is measured here with a zero spectrum
+    # instead of being stored -- the archive's coefficients never received that
+    # correction, so a stored offset would be wrong for real data.
+    zero = _simulate([np.zeros_like(sampling)], sampling)
     lam_model = model_wavelengths(ModelConfig())
     start, stop = probe_slice(lam_model)
     data = load_projection()
 
     for band in ("bp", "rp"):
+        assert np.all(data[f"{band}_offset"] == 0.0), band
+        offset = zero[band][:, 0]
+
         # The production layout: one column per model grid point.
         matrix = np.load(PROJECTION_DIR / f"P_{band}.npy")
         flux = np.zeros((len(spectra), len(lam_model)))
         flux[:, start:stop] = np.vstack(spectra)
-        predicted = flux @ matrix.T + data[f"{band}_offset"]
+        predicted = flux @ matrix.T + offset
 
         reference = simulated[band].T
         scale = np.max(np.abs(reference))
