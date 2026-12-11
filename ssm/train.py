@@ -470,7 +470,9 @@ def load_global(
     template = init_global(cfg, grid, bandset, key)
     tleaves, treedef = jax.tree_util.tree_flatten(template)
     data = np.load(path)
-    leaves = [data[f"leaf_{i:03d}"] for i in range(len(tleaves))]
+    # JAX arrays, not numpy: a numpy leaf cannot be indexed by a traced value
+    # (``gp.ln_s_dust[tier]``) when ``gp`` is closed over by a jitted function.
+    leaves = [jnp.asarray(data[f"leaf_{i:03d}"]) for i in range(len(tleaves))]
     return jax.tree_util.tree_unflatten(treedef, leaves)
 
 

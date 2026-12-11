@@ -113,3 +113,18 @@ def test_the_xp_inversion_does_not_switch_the_process_to_float64():
 
     assert jnp.zeros(1).dtype == jnp.float32
     assert np.all(np.isfinite(rec.flux))
+
+
+def test_a_flux_band_and_the_same_ab_magnitude_give_the_same_flambda():
+    """A nanomaggy is 3.631e-6 Jy; the panels once used 1e-9 Jy (off by 3631)."""
+    from ssm.starplot import band_to_flambda
+    from ssm.surveys.base import SPACE_AB, SPACE_FLUX
+
+    flux_nmgy, err_nmgy = 100.0, 5.0
+    mag = 22.5 - 2.5 * np.log10(flux_nmgy)
+    f_flux, s_flux = band_to_flambda(flux_nmgy, err_nmgy, SPACE_FLUX, 0.0, 12000.0)
+    f_mag, s_mag = band_to_flambda(mag, 2.5 / np.log(10.0) * err_nmgy / flux_nmgy,
+                                   SPACE_AB, 0.0, 12000.0)
+    assert f_flux == pytest.approx(f_mag, rel=1e-6)
+    assert s_flux == pytest.approx(s_mag, rel=1e-6)
+    assert f_flux > 0

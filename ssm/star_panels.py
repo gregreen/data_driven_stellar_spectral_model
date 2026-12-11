@@ -103,14 +103,78 @@ def select_stars(
     return chosen[np.argsort(g[chosen], kind="stable")]
 
 
+def select_with_bands(
+    obs: dict,
+    groups,
+    *,
+    n: int = N_STARS,
+    seed: int = 0,
+    require_xp: bool = True,
+) -> np.ndarray:
+    """``n`` pseudorandom stars that have *every* band of *every* group.
+
+    ``groups`` is a list of band-name lists, e.g. ``[["twomass_J", "twomass_H"],
+    ["vvv_J", "vvv_H"]]`` for stars seen by both surveys.  Sorted by Gaia G.
+    """
+    names = list(obs["band_names"])
+    mask = np.asarray(obs["mask"], dtype=bool)
+    keep = np.ones(len(mask), dtype=bool)
+    for group in groups:
+        for band in group:
+            keep &= mask[:, names.index(band)]
+    if require_xp:
+        for kind in ("bp", "rp"):
+            keep &= np.asarray(obs[f"has_xp_{kind}"], dtype=bool)
+    candidates = np.flatnonzero(keep)
+    n = min(n, len(candidates))
+    chosen = np.random.default_rng(seed).choice(candidates, n, replace=False)
+    g = gaia_g_magnitude(obs, names)
+    return chosen[np.argsort(g[chosen], kind="stable")]
+
+
+def fit_latents(gp, cfg, bandset, obs: dict, indices, *, n_steps: int = 60) -> np.ndarray:
+    """Per-star Gauss-Newton fits of the stars ``indices`` at the *fixed* model.
+
+    A frozen-stage run never fits the stars outside its subset, so their stored
+    latents are the starting guess.  For a plot that asks "how well can this model
+    describe this star", they are solved here: ``n_steps`` GN sweeps from the
+    catalog values, the global parameters untouched.  Returns an
+    ``(n_star, 7)`` array whose rows ``indices`` are the fitted latents.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    from .latent import solve_batch
+    from .model import initial_latent
+    from .train import DUST_KEYS, OBS_KEYS, XP_KEYS
+
+    indices = np.asarray(indices, dtype=np.int64)
+    latent = initial_latent(obs["prior_mean"], obs["parallax"])
+    batch = {
+        key: jnp.asarray(np.asarray(obs[key])[indices])
+        for key in (*OBS_KEYS, *XP_KEYS, *DUST_KEYS)
+        if key in obs
+    }
+    solve = jax.jit(lambda u: solve_batch(gp, u, batch, cfg, bandset))
+    u = jnp.asarray(latent[indices])
+    for _ in range(n_steps):
+        u = solve(u)
+    latent[indices] = np.asarray(u)
+    return latent
+
+
 class StarPanels:
     """The fixed stars, their observations and their XP inversions."""
 
-    def __init__(self, obs: dict, bandset, cfg, indices, *, solve_xp: bool = True):
+    def __init__(
+        self, obs: dict, bandset, cfg, indices, *, solve_xp: bool = True,
+        survey_styles=None,
+    ):
         from .starplot import load_operator, reconstruct, star_data
 
         self.bandset = bandset
         self.cfg = cfg
+        self.survey_styles = survey_styles
         self.indices = np.asarray(indices, dtype=np.int64)
         self.source_id = np.asarray(obs["source_id"])[self.indices]
         self.g = gaia_g_magnitude(obs, obs["band_names"])[self.indices]
@@ -185,6 +249,7 @@ class StarPanels:
             plot_star(
                 data, ax=ax, model=model, bandset=self.bandset,
                 reconstructions=self.reconstructions[k],
+                survey_styles=self.survey_styles,
                 title=f"Gaia DR4 {int(self.source_id[k])}   G = {self.g[k]:.2f}",
             )
             _wavelength_axis(ax, float(lam_um.min()), float(lam_um.max()))
@@ -200,6 +265,8 @@ class StarPanels:
                 bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.85),
             )
             if k == 0:
+                ax.legend(fontsize=6, loc="lower left")
+            elif self.survey_styles:
                 ax.legend(fontsize=6, loc="lower left")
         for ax in axes[n:]:
             ax.axis("off")

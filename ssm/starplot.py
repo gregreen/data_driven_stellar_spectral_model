@@ -119,8 +119,9 @@ def band_to_flambda(
     pivot = float(pivot_angstrom) * u.AA
 
     if space == SPACE_FLUX:
-        f_nu = float(value) * 1.0e-9 * u.Jy  # nanomaggies
-        sigma_f_nu = float(error) * 1.0e-9 * u.Jy
+        # A nanomaggy is 1e-9 maggies and a maggy is 3631 Jy (AB zero point).
+        f_nu = float(value) * 1.0e-9 * AB_ZERO_JY * u.Jy
+        sigma_f_nu = float(error) * 1.0e-9 * AB_ZERO_JY * u.Jy
     else:
         magnitude = float(value) + (float(ab_offset) if space == SPACE_VEGA else 0.0)
         f_nu = AB_ZERO_JY * u.Jy * 10.0 ** (-0.4 * magnitude)
@@ -756,6 +757,7 @@ def plot_star(
     show_z: bool = True,
     reconstructions: Optional[Dict[str, "Reconstruction"]] = None,
     tikhonov: Optional[Dict[str, "Reconstruction"]] = None,
+    survey_styles: Optional[Dict[str, Tuple[str, str]]] = None,
 ):
     """Draw one star's measured SED; returns ``(figure, axis)``.
 
@@ -773,6 +775,11 @@ def plot_star(
     solution has none) and no band fill, so only the line is compared. Where that
     curve goes negative it simply disappears from the logarithmic axis, which is
     itself worth seeing.
+
+    ``survey_styles`` optionally maps a survey key (the part of a band name before
+    the underscore, e.g. ``"twomass"``) to ``(colour, marker)``; the photometry is
+    then drawn one survey at a time, so that two surveys' measurements of the same
+    band can be told apart.  Surveys not in the mapping are drawn in black.
 
     When the figure is created here, a lower panel one third of the main height
     shows the coefficient z-scores -- how hard the regularisation is pulling on
@@ -840,16 +847,28 @@ def plot_star(
         )
 
     if points["lam_um"].size:
-        ax.errorbar(
-            points["lam_um"], points["f"], yerr=points["sigma"],
-            fmt="o", ms=3.5, color="k", ecolor="k", elinewidth=1.3,
-            capsize=2.5, capthick=1.3, zorder=4, label="photometry",
+        surveys = np.array([str(n).split("_")[0] for n in points["name"]])
+        groups = (
+            [("", np.ones(len(surveys), dtype=bool))]
+            if survey_styles is None
+            else [(key, surveys == key) for key in dict.fromkeys(surveys)]
         )
-        for x, f, width in zip(points["lam_um"], points["f"], points["fwhm_um"]):
-            if not np.isfinite(width):
-                continue
-            ax.plot([x - 0.5 * width, x + 0.5 * width], [f, f],
-                    color="0.25", lw=1.0, zorder=3)
+        for key, sel in groups:
+            colour, marker = (survey_styles or {}).get(key, ("k", "o"))
+            ax.errorbar(
+                points["lam_um"][sel], points["f"][sel], yerr=points["sigma"][sel],
+                fmt=marker, ms=3.8, color=colour, ecolor=colour, elinewidth=1.3,
+                capsize=2.5, capthick=1.3, zorder=4,
+                label=(key or "photometry") if survey_styles else "photometry",
+            )
+            for x, f, width in zip(
+                points["lam_um"][sel], points["f"][sel], points["fwhm_um"][sel]
+            ):
+                if not np.isfinite(width):
+                    continue
+                ax.plot([x - 0.5 * width, x + 0.5 * width], [f, f],
+                        color=colour if survey_styles else "0.25",
+                        alpha=0.8 if survey_styles else 1.0, lw=1.0, zorder=3)
 
     if model is not None:
         lam_model_um = np.linspace(lo, hi, 800) if lo else None
