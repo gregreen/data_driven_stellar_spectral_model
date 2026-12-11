@@ -1,10 +1,11 @@
-"""Gaia BP/RP spectra: an affine projection of the incident flux density.
+"""Gaia BP/RP spectra: a linear projection of the incident flux density.
 
 Prediction
 ----------
-Gaia's XP coefficients are an **affine** function of the source spectrum,
+Gaia's XP coefficients are an essentially **linear** function of the source
+spectrum,
 
-    c = P f_lambda + b ,
+    c = P f_lambda ,
 
 one projection matrix per instrument (BP, RP).  ``f_lambda`` is the model
 spectrum on the model grid, in W m^-2 nm^-1; ``c`` is the vector of
@@ -13,23 +14,26 @@ These are *not* flux densities at sample wavelengths, and they are not
 interchangeable with a spectrum: recovering the latter from the former is an
 ill-posed inverse (regularised, it gives a spectrum good to R ~ 20-50).
 
-The additive ``b`` is of instrumental origin.  Measured against the GaiaXPy
-simulator it is about 1e-8 of the coefficient vector of a G = 15 star, while the
-linear part is correct to ~1e-9 relative (see :mod:`ssm.xp_projection`).  It is
-therefore negligible in the likelihood and belongs in a per-instrument zero
-point rather than in the model -- calling the map linear, as an earlier version
-of this paragraph did, is precisely the approximation that hides that term.
+``P`` is the **mean of the DR4 instrument-model ensemble**, so it is linear by
+construction: Gaia does not deliver one instrument model but an ensemble of
+them, and the mean of a set of linear maps is linear.  GaiaXPy's simulator
+does appear to add a constant, but that is its DR4 output correction rather
+than part of the projection, and the archive's coefficients never received it
+-- see ``ModelConfig.xp_use_offset`` and ``scripts/xp_correction_coverage.py``.
+Calling the map linear is therefore exact for the operator this module uses;
+the constant was an artefact of the simulator's wrapper.
 
-Because the map is affine and ``P`` is precomputed, the prediction is one matmul
-plus a constant -- cheap, exact, and independent of the network.
+Because ``P`` is precomputed, the prediction is one matmul -- cheap, exact, and
+independent of the network.
 
-**The real matrices are built by :mod:`ssm.xp_projection`**, which probes the
-GaiaXPy simulator with Cartesian basis vectors and writes ``P_bp.npy`` /
-``P_rp.npy`` (one column per model grid point, zeros outside 300-1200 nm).  This
-module loads those files when they are present.  :func:`projection_matrix` keeps
-a box-car fallback for the case where they have not been built yet -- that
-fallback is *not* the instrument operator and must not be used for a real fit;
-it exists so that the likelihood and the plumbing can be exercised offline.
+**The real matrices are built by :mod:`ssm.xp_projection`**, which reads the
+ensemble straight out of GaiaXPy (``ssm.gaia_ensemble``) and writes
+``P_bp.npy`` / ``P_rp.npy`` (one column per model grid point, zeros outside
+300-1200 nm).  This module loads those files when they are present.
+:func:`projection_matrix` keeps a box-car fallback for the case where they have
+not been built yet -- that fallback is *not* the instrument operator and must
+not be used for a real fit; it exists so that the likelihood and the plumbing
+can be exercised offline.
 
     $ ssm xp-projection        # writes data/gaia_xp/P_{bp,rp}.npy
 
@@ -284,20 +288,39 @@ class Projection:
 _PROJECTION_CACHE: Dict[str, Projection] = {}
 
 
-def load_projection(kind: str, path: Optional[Path] = None) -> Projection:
-    """Read ``projection.npz`` (written by :mod:`ssm.xp_projection`) once."""
-    key = f"{kind}:{path}"
+def load_projection(
+    kind: str, path: Optional[Path] = None, *, config=None
+) -> Projection:
+    """Read ``projection.npz`` (written by :mod:`ssm.xp_projection`) once.
+
+    The affine constant is zeroed when ``config.xp_use_offset`` is False, the
+    default: it belongs to simulated coefficient space and the archive's
+    coefficients do not carry it.  Applying it here rather than inside
+    :func:`block` keeps the probability function free of Python control flow, so
+    it stays jittable, and keeps the fit and the diagnostic panels on the same
+    forward model.
+    """
+    if config is None:
+        from ..config import ModelConfig
+
+        config = ModelConfig()
+    use_offset = bool(config.xp_use_offset)
+
+    key = f"{kind}:{path}:{use_offset}"
     if key in _PROJECTION_CACHE:
         return _PROJECTION_CACHE[key]
     source = Path(path) if path is not None else PROJECTION_DIR / "projection.npz"
     data = np.load(source)
     start, stop = (int(v) for v in data["model_slice"])
+    offset = np.asarray(data[f"{kind}_offset"], dtype=np.float64)
+    if not use_offset:
+        offset = np.zeros_like(offset)
     projection = Projection(
         kind=kind,
         matrix=np.asarray(data[f"{kind}_matrix"], dtype=np.float64),
         start=start,
         stop=stop,
-        offset=np.asarray(data[f"{kind}_offset"], dtype=np.float64),
+        offset=offset,
         wavelength_angstrom=np.asarray(data["lam_model_angstrom"], dtype=float)[
             start:stop
         ],

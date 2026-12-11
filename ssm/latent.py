@@ -79,8 +79,8 @@ def star_blocks(gp, u, obs, cfg, bandset):
     # this is resolved once at trace time and costs nothing when XP is absent.
     if "c_bp" in obs:
         blocks[0:0] = [
-            gaia_xp.block(spectrum, obs, gaia_xp.load_projection("bp")),
-            gaia_xp.block(spectrum, obs, gaia_xp.load_projection("rp")),
+            gaia_xp.block(spectrum, obs, gaia_xp.load_projection("bp", config=cfg)),
+            gaia_xp.block(spectrum, obs, gaia_xp.load_projection("rp", config=cfg)),
         ]
     return (
         jnp.concatenate([b.r for b in blocks]),

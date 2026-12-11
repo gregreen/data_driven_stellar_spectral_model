@@ -335,6 +335,23 @@ class ModelConfig:
     #: weaker link, and a tight prior here would force the discrepancy into the
     #: per-star distances instead.
     sigma_xp_zp: float = 0.05
+    #: Whether the XP forward model includes the affine constant measured from the
+    #: simulator's zero spectrum.  **Off by default.**
+    #:
+    #: The constant is real in *simulated* coefficient space -- it is close to the
+    #: correction the simulator adds for its faintest magnitude bin, with norm
+    #: 1.187 (BP) / 1.205 (RP) -- but the archive's published coefficients never
+    #: received that correction.  Scanning all 318,234 stars, 53 (BP) and 37 (RP)
+    #: fall inside intervals the forward correction cannot produce, at 87% of the
+    #: density of the neighbouring intervals, which rules out the corrected
+    #: hypothesis (``scripts/xp_correction_coverage.py``).  Subtracting the
+    #: constant from archive data would therefore insert a spurious constant into
+    #: every coefficient.
+    #:
+    #: It is shared by the training likelihood and the reconstruction used for the
+    #: diagnostic panels, so both see the same forward model.  Turn it on only
+    #: when working with simulated coefficients, e.g. a closure test.
+    xp_use_offset: bool = False
     sigma_parallax_zp: float = 0.02
 
     # --- bookkeeping --------------------------------------------------------
