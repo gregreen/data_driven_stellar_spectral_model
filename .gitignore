@@ -21,6 +21,7 @@ data/interim/
 data/training/
 data/training_*/
 data/filters/
+data/dustmaps/
 data/priors/*.h5
 data/priors/*.json
 # Every assembled training table, whatever prior set it was built from.  These
