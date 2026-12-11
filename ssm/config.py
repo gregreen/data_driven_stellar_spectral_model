@@ -273,6 +273,12 @@ class ModelConfig:
     seed: int = 0
     validation_fraction: float = 0.125
 
+    #: The optimizer refuses an update whose result is not finite (one NaN would
+    #: otherwise destroy every parameter).  That guard is silent by nature, so
+    #: the loop counts the refusals and stops the run after this many *in a row*:
+    #: at that point it is not an accident, the gradient is broken.
+    max_consecutive_rejections: int = 20
+
     # --- progress reporting -------------------------------------------------
     #: Validation metrics every this many steps.  The Gauss-Newton refit makes
     #: a validation call cost about as much as a fraction of a training step,

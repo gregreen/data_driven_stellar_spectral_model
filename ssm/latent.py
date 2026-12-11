@@ -63,25 +63,36 @@ def prior_block(obs, u, cfg) -> Block:
     return Block(r=r, w=jnp.ones_like(r), deviance=jnp.sum(r**2))
 
 
+def named_blocks(gp, u, obs, cfg, bandset):
+    """``[(name, Block)]`` for one star, in the order they are stacked.
+
+    A star contributes a block for every observable it *has*; an observable it
+    lacks returns an all-zero block (see ``observables/gaia_xp.py``), so it adds
+    nothing to the residual, the weights or the deviance.
+    """
+    spectrum = evaluate_spectrum(gp, u, cfg, bandset.lam)
+    blocks = []
+    # Gaia XP, when the observation table carries it.  The keys are static, so
+    # this is resolved once at trace time and costs nothing when XP is absent.
+    if "c_bp" in obs:
+        for kind in ("bp", "rp"):
+            projection = gaia_xp.load_projection(kind, config=cfg)
+            blocks.append((f"xp_{kind}", gaia_xp.block(spectrum, obs, projection)))
+    blocks += [
+        ("photometry", photometry.block(spectrum, obs, bandset)),
+        ("parallax", parallax.block(spectrum, obs)),
+        ("prior", prior_block(obs, u, cfg)),
+    ]
+    return blocks
+
+
 def star_blocks(gp, u, obs, cfg, bandset):
     """``(r, w, deviance)`` for one star, stacked over every observable.
 
     ``r`` is the whitened residual the Jacobian is taken of, ``w`` the frozen
     Gauss-Newton weights and ``deviance`` the ``-2 ln`` posterior contribution.
     """
-    spectrum = evaluate_spectrum(gp, u, cfg, bandset.lam)
-    blocks = [
-        photometry.block(spectrum, obs, bandset),
-        parallax.block(spectrum, obs),
-        prior_block(obs, u, cfg),
-    ]
-    # Gaia XP, when the observation table carries it.  The keys are static, so
-    # this is resolved once at trace time and costs nothing when XP is absent.
-    if "c_bp" in obs:
-        blocks[0:0] = [
-            gaia_xp.block(spectrum, obs, gaia_xp.load_projection("bp", config=cfg)),
-            gaia_xp.block(spectrum, obs, gaia_xp.load_projection("rp", config=cfg)),
-        ]
+    blocks = [b for _, b in named_blocks(gp, u, obs, cfg, bandset)]
     return (
         jnp.concatenate([b.r for b in blocks]),
         jnp.concatenate([b.w for b in blocks]),
@@ -89,10 +100,19 @@ def star_blocks(gp, u, obs, cfg, bandset):
     )
 
 
+def star_deviance_parts(gp, u, obs, cfg, bandset):
+    """``{name: -2 ln L contribution}`` for one star, for diagnostics."""
+    return {
+        name: block.deviance
+        for name, block in named_blocks(gp, u, obs, cfg, bandset)
+    }
+
+
 def star_residual(gp, u, obs, cfg, bandset):
     """Whitened residual vector for one star.
 
-    Layout: ``[n_band photometry, 1 parallax, 4 theta prior, 1 xi prior]``.
+    Layout: ``[XP bp, XP rp, n_band photometry, 1 parallax, 4 theta prior,
+    1 xi prior]``, the XP blocks only when the table carries them.
     The weights are dropped here because this is what ``jax.jacfwd``
     differentiates, and the weights are held constant across the step.
     """

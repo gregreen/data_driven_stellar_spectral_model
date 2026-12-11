@@ -96,6 +96,12 @@ def record(
         total += value
     row["pen_total"] = total
     row["loss"] = float(metrics["loss"])
+    # Per-observable mean deviance, and whether the optimizer accepted the step.
+    for key, value in metrics.items():
+        if key.startswith("dev_"):
+            row[key] = float(value)
+    if "sane" in metrics:
+        row["rejected"] = int(not bool(metrics["sane"]))
     if val is not None:
         row["val_nll"] = float(val["nll"])
         row["val_pen_total"] = float(val["pen_total"])

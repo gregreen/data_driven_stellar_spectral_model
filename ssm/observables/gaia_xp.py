@@ -362,7 +362,20 @@ def block(spectrum, obs, projection: Projection):
     from .base import Block
 
     kind = projection.kind
-    factor = unpack_factor(obs[f"chol_{kind}"], projection.n_coeff)
+    present = obs[f"has_xp_{kind}"]
+    n_coeff = projection.n_coeff
+
+    # A star without this instrument's spectrum stores an all-zero factor.  Its
+    # block must not enter the likelihood at all, and masking the *output* is
+    # not enough: ``log(0)`` and a solve against a singular factor are computed
+    # first, and ``where`` multiplies their infinite derivatives by zero, which
+    # is NaN.  That NaN reaches every parameter the XP range touches.  So the
+    # inputs are replaced by a harmless identity system *before* anything is
+    # evaluated, and the outputs are then zeroed.
+    packed = obs[f"chol_{kind}"]
+    factor = unpack_factor(packed, n_coeff)
+    factor = jnp.where(present, factor, jnp.eye(n_coeff, dtype=factor.dtype))
+    data = jnp.where(present, obs[f"c_{kind}"], 0.0)
 
     flux = jnp.exp(spectrum.ln_f) * FLUX_UNIT_W_M2_NM
     linear = jnp.asarray(projection.matrix) @ flux[projection.start : projection.stop]
@@ -371,13 +384,10 @@ def block(spectrum, obs, projection: Projection):
     scale = 10.0 ** (-0.4 * spectrum.gp.xp_zp[projection.zp_index])
     predicted = scale * linear + jnp.asarray(projection.offset)
 
-    residual = jsl.solve_triangular(
-        factor, obs[f"c_{kind}"] - predicted, lower=True
-    )
+    residual = jsl.solve_triangular(factor, data - predicted, lower=True)
     log_det = 2.0 * jnp.sum(jnp.log(jnp.diagonal(factor)))
     deviance = jnp.sum(residual**2) + log_det
 
-    present = obs[f"has_xp_{kind}"]
     return Block(
         r=jnp.where(present, residual, 0.0),
         w=jnp.where(present, 1.0, 0.0) * jnp.ones_like(residual),

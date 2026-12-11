@@ -40,7 +40,7 @@ from .calibration import calibration_regularization
 from .config import MODELS_DIR, ModelConfig, PLOT_DIR, WavelengthGrid
 from .dataset import load_observations
 from .filters import BandSet, load_band_set
-from .latent import solve_batch, star_deviance
+from .latent import solve_batch, star_deviance_parts
 from .model import GlobalParams, init_global, initial_latent, intrinsic_ln_f
 from .network import l2_penalty
 
@@ -277,13 +277,35 @@ def make_optimizer(cfg: ModelConfig, n_steps: int, gp: GlobalParams):
     )
 
 
+def observable_deviances(parts, obs_batch) -> Dict[str, jnp.ndarray]:
+    """Mean ``-2 ln L`` of each observable, over the stars that *have* it.
+
+    Averaging over all stars would make an observable look better the rarer it
+    is; a star without XP contributes exactly zero to the XP term, so the
+    denominator is the number of stars with a spectrum.
+    """
+    present = {
+        "photometry": jnp.any(obs_batch["mask"], axis=-1),
+        "parallax": obs_batch["use_parallax"],
+        "prior": jnp.ones(obs_batch["mask"].shape[:1], dtype=bool),
+        "xp_bp": obs_batch.get("has_xp_bp"),
+        "xp_rp": obs_batch.get("has_xp_rp"),
+    }
+    out = {}
+    for name, deviance in parts.items():
+        n = jnp.maximum(jnp.sum(present[name]), 1)
+        out[f"dev_{name}"] = jnp.sum(deviance) / n
+    return out
+
+
 def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int, gp):
     optimizer = make_optimizer(cfg, n_steps, gp)
 
     def global_loss(gp, u_batch, obs_batch, ln_r0_init):
-        deviance = jax.vmap(star_deviance, in_axes=(None, 0, 0, None, None))(
+        parts = jax.vmap(star_deviance_parts, in_axes=(None, 0, 0, None, None))(
             gp, u_batch, obs_batch, cfg, bandset
         )
+        deviance = sum(parts.values())
         # 0.5 * deviance, so that the Gaussian limit is exactly the old
         # 0.5 * chi^2 and the regularization keeps its relative weight.
         nll = 0.5 * jnp.mean(deviance)
@@ -291,7 +313,11 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
         total = nll + sum(terms[name] for name in PENALTY_GROUPS)
         # ``aux`` carries the breakdown out of the same forward pass: splitting
         # the loss into the pieces would otherwise cost another evaluation.
-        return total, {"nll": nll, **{f"pen_{k}": v for k, v in terms.items()}}
+        return total, {
+            "nll": nll,
+            **{f"pen_{k}": v for k, v in terms.items()},
+            **observable_deviances(parts, obs_batch),
+        }
 
     @jax.jit
     def step(gp, opt_state, u_batch, obs_batch, ln_r0_init):
@@ -314,7 +340,7 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
         gp = jax.tree_util.tree_map(
             lambda new, old: jnp.where(sane, new, old), proposed, gp
         )
-        return gp, opt_state, u_batch, {**metrics, "loss": loss}
+        return gp, opt_state, u_batch, {**metrics, "loss": loss, "sane": sane}
 
     @jax.jit
     def refit(gp, u_batch, obs_batch):
@@ -504,6 +530,8 @@ def train(
         dynamic_ncols=True,
     )
     step_count = 0
+    n_rejected = 0
+    consecutive = 0
     for epoch in range(cfg.n_epochs):
         perm = rng.permutation(train_idx)
         for b in range(n_batch):
@@ -516,6 +544,22 @@ def train(
             )
             u_all = u_all.at[idx].set(u_batch)
             step_count += 1
+
+            if bool(metrics["sane"]):
+                consecutive = 0
+            else:
+                n_rejected += 1
+                consecutive += 1
+                log.warning(
+                    "step %d: non-finite update refused (%d so far)",
+                    step_count,
+                    n_rejected,
+                )
+                if consecutive >= cfg.max_consecutive_rejections:
+                    raise RuntimeError(
+                        f"{consecutive} consecutive optimizer steps were refused "
+                        "for a non-finite gradient; the run is not training"
+                    )
 
             # Validation starts from the per-star values the previous call left
             # behind, so one Gauss-Newton sweep per call is enough to keep them
@@ -566,6 +610,8 @@ def train(
                 )
     bar.close()
 
+    if n_rejected:
+        log.warning("%d of %d steps were refused as non-finite", n_rejected, step_count)
     cfg.save(run_dir / "config.json")
     save_global(run_dir / "params.npz", gp)
     np.savez(
