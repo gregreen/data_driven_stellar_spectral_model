@@ -409,6 +409,14 @@ class ModelConfig:
     #: diagnostic panels, so both see the same forward model.  Turn it on only
     #: when working with simulated coefficients, e.g. a closure test.
     xp_use_offset: bool = False
+    #: The model-wavelength range (nm) each XP operator is applied to.  The
+    #: operators ``P_BP`` and ``P_RP`` are stored on 300-1200 nm; outside these
+    #: windows their columns are negligible (BP responds below ~700 nm, RP between
+    #: ~600 and ~1160 nm), so the likelihood drops them -- a smaller matrix-vector
+    #: product per star, and the prediction changes by far less than the
+    #: coefficients' own precision (see ``tests/test_xp_range.py``).
+    xp_range_bp_nm: Tuple[float, float] = (300.0, 700.0)
+    xp_range_rp_nm: Tuple[float, float] = (600.0, 1160.0)
     sigma_parallax_zp: float = 0.02
 
     # --- bookkeeping --------------------------------------------------------

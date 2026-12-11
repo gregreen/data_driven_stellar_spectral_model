@@ -258,6 +258,12 @@ ssm download-xp --cancel-pending     # abort this account's unfinished jobs
 
 drains them before starting.
 
+**The window.**  The stored operators cover 300-1200 nm, but each instrument is
+applied only to its own window (`ModelConfig.xp_range_bp_nm = (300, 700)`,
+`xp_range_rp_nm = (600, 1160)`): 149 of 245 columns for BP and 117 for RP.  The
+dropped columns change the predicted coefficients by 1e-5 (BP) and 8e-5 (RP) of
+their size, far below the archive's precision (`tests/test_xp_range.py`).
+
 **The observable.**  `observables/gaia_xp.py` implements the linear projection
 `c = P f_lambda` with a whitening by the coefficient covariance, and the
 matrices are now **measured**, not guessed:

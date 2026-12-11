@@ -311,8 +311,9 @@ def load_projection(
 
         config = ModelConfig()
     use_offset = bool(config.xp_use_offset)
+    window = tuple(float(v) for v in getattr(config, f"xp_range_{kind}_nm"))
 
-    key = f"{kind}:{path}:{use_offset}"
+    key = f"{kind}:{path}:{use_offset}:{window}"
     if key in _PROJECTION_CACHE:
         return _PROJECTION_CACHE[key]
     source = Path(path) if path is not None else PROJECTION_DIR / "projection.npz"
@@ -336,8 +337,34 @@ def load_projection(
             f"{source}: {kind} matrix has {projection.matrix.shape[1]} columns but "
             f"model_slice covers {projection.stop - projection.start} grid points"
         )
+    projection = restrict_to_range(projection, window)
     _PROJECTION_CACHE[key] = projection
     return projection
+
+
+def restrict_to_range(projection: Projection, window_nm) -> Projection:
+    """Keep only the columns whose model wavelength lies in ``window_nm``.
+
+    The stored operator covers the union of both instruments (300-1200 nm); each
+    instrument only needs its own window.  The columns are contiguous, so this
+    just narrows ``start``/``stop`` and the matrix.
+    """
+    lo, hi = window_nm
+    lam_nm = np.asarray(projection.wavelength_angstrom, dtype=float) / 10.0
+    inside = np.flatnonzero((lam_nm >= lo) & (lam_nm <= hi))
+    if len(inside) < 2:
+        raise ValueError(
+            f"{projection.kind}: no model grid points in {lo:.0f}-{hi:.0f} nm"
+        )
+    first, last = int(inside[0]), int(inside[-1]) + 1
+    return Projection(
+        kind=projection.kind,
+        matrix=projection.matrix[:, first:last],
+        start=projection.start + first,
+        stop=projection.start + last,
+        offset=projection.offset,
+        wavelength_angstrom=projection.wavelength_angstrom[first:last],
+    )
 
 
 def unpack_factor(packed, n_coeff: int):
