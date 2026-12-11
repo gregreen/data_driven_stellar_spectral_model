@@ -51,19 +51,38 @@ FLUX_UNIT_W_M2_NM = 1.0e-18
 #: Bands too wide to be worth drawing as points next to XP.
 SKIP_BANDS = ("gaia_G", "gaia_BP", "gaia_RP")
 
-#: Reconstruction grid: 128 samples over each instrument's own range.
-XP_N_POINTS = 128
+#: Default curvature damping on ``ln f``, per instrument.  Scale-free by
+#: construction: the penalty is a squared fractional change, so the same value
+#: means the same thing for a bright and a faint star and at every wavelength.
+#: Provisional -- to be calibrated by measurement, not by the discrepancy
+#: principle (on real stars that target is only reachable by a spectrum that
+#: oscillates through zero, because the archive covariance is optimistic about
+#: shape).
+XP_EPS_DEFAULT = {"bp": 1.0, "rp": 10.0}
 
-#: Validity ranges, in Angstrom: BP 330-680 nm, RP 640-1050 nm.  They overlap
-#: between 640 and 680 nm, which is the useful check on the two reconstructions.
-XP_RANGES = {"bp": (3300.0, 6800.0), "rp": (6400.0, 10500.0)}
+#: Default slope damping on ``ln f``, per instrument, same units.
+#: Curvature alone cannot suppress every mode we dislike: a straight line has
+#: zero curvature, so directions the coefficients barely constrain are free to
+#: slide, and the two endpoints each appear in only one second difference.  A
+#: first difference touches every point, so a small slope weight pins those modes
+#: without competing with the curvature term where curvature applies.
+XP_SLOPE_DEFAULT = {"bp": 1.0e-2, "rp": 1.0e-2}
 
-#: The wavelengths where the XP operator actually carries information, in
-#: Angstrom (330-1055 nm).  Outside it the columns of ``P`` are essentially zero
-#: and the inverse problem has nothing to say: a smoothing-only prior leaves the
-#: flux free there, and it runs away.  The reconstruction is therefore restricted
-#: to this window rather than merely penalised outside it.
-XP_VALID_RANGE_ANGSTROM = (3300.0, 10550.0)
+#: The affine constant is switched by ``ModelConfig.xp_use_offset``, shared with
+#: the training likelihood so that the fit and the panels use the same forward
+#: model.  It defaults to False: the constant belongs to simulated coefficient
+#: space, but the archive's coefficients never received that correction (see
+#: ``scripts/xp_correction_coverage.py``), so subtracting it would insert a
+#: spurious constant into every coefficient.
+
+#: Tikhonov weight of the Gaia DR4 external-calibration pseudo-inverse, per
+#: instrument, exactly as published.  **Not interchangeable with
+#: ``XP_EPS_DEFAULT``**: that weight multiplies a second difference of ``ln f``
+#: and so is scale-free, whereas this one multiplies ``|f|^2`` and therefore has
+#: units of inverse flux squared.  It is only meaningful because the model flux
+#: unit is fixed (1e-18 W m^-2 nm^-1); in that unit the two weights happen to be
+#: of the same order, which is what makes the comparison informative.
+TIKHONOV_EPS_DEFAULT = {"bp": 0.017, "rp": 0.042}
 
 
 # ---------------------------------------------------------------------------
@@ -155,21 +174,9 @@ class Reconstruction:
     sigma: np.ndarray
     n_eff: float            # effective number of well-determined samples
     chi2: float             # whitened residual per coefficient
-    mu: float = 0.0         # regularisation strength chosen by GCV
-
-
-def _resample_matrix(n_from: int, n_to: int) -> np.ndarray:
-    """Linear interpolation from ``n_from`` grid points onto ``n_to``."""
-    x_from = np.linspace(0.0, 1.0, n_from)
-    x_to = np.linspace(0.0, 1.0, n_to)
-    matrix = np.zeros((n_from, n_to))
-    idx = np.clip(np.searchsorted(x_from, x_to) - 1, 0, n_from - 2)
-    for k, (lo, hi) in enumerate(zip(idx, idx + 1)):
-        span = x_from[hi] - x_from[lo]
-        w = 0.0 if span == 0 else (x_to[k] - x_from[lo]) / span
-        matrix[lo, k] = 1.0 - w
-        matrix[hi, k] = w
-    return matrix
+    mu: float = 0.0         # curvature weight actually used
+    nu: float = 0.0         # slope weight actually used
+    iterations: int = 0     # Gauss-Newton steps taken
 
 
 def _second_difference(n: int) -> np.ndarray:
@@ -183,119 +190,467 @@ def _second_difference(n: int) -> np.ndarray:
     return d
 
 
+def _first_difference(n: int) -> np.ndarray:
+    """Forward differences, ``(n-1, n)``.
+
+    Every grid point appears in at least one row, including both endpoints --
+    unlike a second difference, where the first and last value each appear only
+    once and are therefore barely constrained.
+    """
+    if n < 2:
+        return np.zeros((1, n))
+    d = np.zeros((n - 1, n))
+    rows = np.arange(n - 1)
+    d[rows, rows] = -1.0
+    d[rows, rows + 1] = 1.0
+    return d
+
+
+def covariance_whitening(packed_cholesky: np.ndarray, n_coeff: int) -> np.ndarray:
+    """``W`` with ``W^T W = C^-1``, from the packed per-star factor.
+
+    ``C`` is whitened through a floored eigendecomposition rather than through
+    ``L^-1`` directly: the published correlations are strongly degenerate (the
+    covariance condition number reaches ~1e17), so ``L^-1`` amplifies the near-null
+    directions by orders of magnitude and turns round-off into signal.  The floor
+    is relative, at ``1e-8`` of the largest eigenvalue.
+    """
+    factor = unpack_lower(np.asarray(packed_cholesky)[None, :], n_coeff)[0]
+    covariance_matrix = factor @ factor.T
+    values, vectors = np.linalg.eigh(covariance_matrix)
+    floor = max(float(values.max()), 1e-300) * 1e-8
+    return (vectors / np.sqrt(np.maximum(values, floor))).T
+
+
+_OPERATOR_CACHE: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def load_operator(kind: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """This instrument's operator: ``(matrix, offset, wavelength_angstrom)``.
+
+    A thin wrapper over :func:`ssm.xp_projection.build_or_load_operator`, which
+    keeps a disk cache keyed on the request and verifies the stored arrays
+    against it before they are used.  Also memoised in-process, because a panel
+    asks for each instrument once per star.
+    """
+    if kind in _OPERATOR_CACHE:
+        return _OPERATOR_CACHE[kind]
+
+    from .xp_projection import build_or_load_operator
+
+    operator = build_or_load_operator(kind)
+    _OPERATOR_CACHE[kind] = operator
+    return operator
+
+
+_SOLVER = None
+
+#: Relative diagonal inflation applied to the covariance before whitening.  The
+#: published correlations are degenerate enough that a floored eigendecomposition
+#: is not always enough, and a covariance that collapses to zero along a
+#: direction makes the design matrix so badly scaled that the SVD grinds.  Adding
+#: ``1e-6 c_i^2`` to the diagonal leaves a well-determined covariance untouched
+#: while keeping a degenerate one invertible.
+_JITTER = 1.0e-6
+
+#: Absolute diagonal floor, added alongside the relative term.  A coefficient that
+#: is exactly zero gets no relative inflation, so its variance would stay zero and
+#: the whitening would still blow up along that direction.
+_JITTER_ABS = 1.0e-12
+
+#: Fixed Gauss-Newton budget.  A fixed count keeps the whole solve inside one
+#: compiled kernel; the step is safeguarded by a backtracking line search.
+#:
+#: Both numbers used to be far too small (12 steps, 6 halvings), and the failure
+#: was silent: on a bright star the loop ran out of halvings after two iterations
+#: at the lowest smoothing weight and returned that point as if it were the
+#: answer, so ``chi2/n`` *rose* as the damping was weakened (0.008 -> 0.016).
+#: Measured on real stars, a cold start needs 23 to 126 steps to converge, and the
+#: first step is rejected at every iteration, so a 1/32 step ceiling is not enough
+#: reduction either.  The count is now generous and the loop exits as soon as the
+#: step stops moving, reporting how many steps it actually used.  Because the
+#: exit is a ``while_loop`` test rather than an unrolled count, the ceiling costs
+#: nothing when a solve converges early -- the median is 16 steps, and the worst
+#: case seen on the plotted stars is 195.
+_GN_ITERATIONS = 400
+_GN_HALVINGS = 12
+
+#: Stop when a step moves ``ln f`` by less than this, or when it buys less than
+#: ``_GN_GAIN`` of the objective: near a flat ridge the step can stay larger than
+#: any sane distance tolerance while improving the objective by no more than
+#: round-off, and crawling for the rest of the budget is not convergence.
+_GN_TOLERANCE = 1.0e-9
+_GN_GAIN = 1.0e-12
+
+
+def _unpack_factor(packed, n_coeff: int):
+    """``(n_coeff, n_coeff)`` lower Cholesky factor, in JAX."""
+    import jax.numpy as jnp
+
+    rows, cols = np.tril_indices(n_coeff)
+    zeros = jnp.zeros((n_coeff, n_coeff), dtype=jnp.float64)
+    return zeros.at[jnp.asarray(rows), jnp.asarray(cols)].set(jnp.asarray(packed))
+
+
+def _jitted_solver():
+    """The reconstruction kernel, compiled once and reused.
+
+    Double precision is enabled for the duration of the process: the matrices are
+    tiny so the GPU cost is nil, and float32 would give up most of the dynamic
+    range that the whitening needs.
+    """
+    global _SOLVER
+    if _SOLVER is not None:
+        return _SOLVER
+
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+
+    @jax.jit
+    def solve(coefficients, packed, matrix, offset, curvature, slope_op, eps, nu,
+              jitter, jitter_abs):
+        n_coeff, n_points = matrix.shape
+
+        # Covariance, inflated on the diagonal, and its whitening.
+        factor = _unpack_factor(packed, n_coeff)
+        covariance = factor @ factor.T
+        inflation = jitter * coefficients ** 2 + jitter_abs
+        covariance = covariance + inflation[:, None] * jnp.eye(n_coeff)
+        values, vectors = jnp.linalg.eigh(covariance)
+        floor = jnp.maximum(jnp.max(values), 1e-300) * 1e-8
+        whitening = (vectors / jnp.sqrt(jnp.maximum(values, floor))).T
+
+        design = whitening @ (matrix * FLUX_UNIT_W_M2_NM)
+        target = whitening @ (coefficients - offset)
+        scale = jnp.linalg.norm(design)
+        a_matrix = design / scale
+        b_vector = target / scale
+        weight_c = jnp.sqrt(eps)
+        weight_s = jnp.sqrt(nu)
+
+        # Start from the least-squares straight line, as before.
+        basis = jnp.stack(
+            [jnp.ones(n_points), jnp.linspace(-1.0, 1.0, n_points)], axis=1
+        )
+        projected = a_matrix @ basis
+        gram = projected.T @ projected + 1e-12 * jnp.eye(2)
+        line = jnp.linalg.solve(gram, projected.T @ b_vector)
+        fitted_line = basis @ line
+        amplitude = 1e-2 * jnp.max(jnp.abs(fitted_line), initial=0.0)
+        state = jnp.log(jnp.maximum(fitted_line, jnp.maximum(amplitude, 1e-300)))
+
+        def objective(x):
+            flux = jnp.exp(x)
+            residual = a_matrix @ flux - b_vector
+            d2 = curvature @ x
+            d1 = slope_op @ x
+            return residual @ residual + eps * (d2 @ d2) + nu * (d1 @ d1)
+
+        def augmented_at(flux, x):
+            return jnp.concatenate(
+                [
+                    a_matrix * flux,
+                    weight_c * curvature,
+                    weight_s * slope_op,
+                ],
+                axis=0,
+            ), jnp.concatenate(
+                [
+                    b_vector - a_matrix @ flux,
+                    -weight_c * (curvature @ x),
+                    -weight_s * (slope_op @ x),
+                ]
+            )
+
+        def truncated_solve(augmented, rhs):
+            u, s, vt = jnp.linalg.svd(augmented, full_matrices=False)
+            tolerance = s[0] * max(augmented.shape) * jnp.finfo(jnp.float64).eps
+            inv_s = jnp.where(s > tolerance, 1.0 / jnp.maximum(s, tolerance), 0.0)
+            return u, s, vt, vt.T @ (inv_s * (u.T @ rhs))
+
+        current = objective(state)
+        # The outer loop is a ``while_loop``, not an unrolled ``range``: the row
+        # count grows with the budget, and unrolling 200 steps x 12 halvings makes
+        # a graph that costs minutes to compile for a problem this small.  A
+        # ``while_loop`` traces the body once and genuinely stops when the step no
+        # longer moves, so the budget is a ceiling rather than a cost.
+        carry = (
+            state,                                    # ln f
+            current,                                  # objective there
+            jnp.zeros(n_points, dtype=jnp.float64),    # last step direction
+            jnp.zeros((), dtype=jnp.int32),            # steps used
+            jnp.asarray(False),                        # converged
+            jnp.zeros((), dtype=jnp.int32),            # steps attempted
+        )
+
+        def keep_going(loop):
+            return jnp.logical_and(
+                loop[5] < _GN_ITERATIONS, jnp.logical_not(loop[4])
+            )
+
+        def advance(loop):
+            state, current, _, used, _, attempted = loop
+            augmented, rhs = augmented_at(jnp.exp(state), state)
+            _, _, _, delta = truncated_solve(augmented, rhs)
+
+            previous = state
+            before = current
+            step = jnp.asarray(1.0)
+            accepted = jnp.asarray(False)
+            for _ in range(_GN_HALVINGS):
+                candidate = state + step * delta
+                value = objective(candidate)
+                better = (value < current) & jnp.logical_not(accepted)
+                state = jnp.where(better, candidate, state)
+                current = jnp.where(better, value, current)
+                accepted = jnp.logical_or(accepted, better)
+                step = jnp.where(better, step, 0.5 * step)
+
+            # No descent anywhere along the ladder means a stationary point to
+            # within the halvings available, which is as converged as this gets;
+            # a gain at the level of round-off means the same thing more slowly.
+            gain = before - current
+            settled = jnp.logical_or(
+                jnp.logical_not(accepted),
+                jnp.logical_or(
+                    jnp.linalg.norm(state - previous) < _GN_TOLERANCE,
+                    gain <= _GN_GAIN * jnp.maximum(jnp.abs(current), 1e-300),
+                ),
+            )
+            return (state, current, delta, used + 1, settled, attempted + 1)
+
+        state, current, _, used, _, _ = jax.lax.while_loop(
+            keep_going, advance, carry
+        )
+
+        flux = jnp.exp(state)
+
+        # Statistics at the solution, from the linearised system.
+        augmented, _ = augmented_at(flux, state)
+        u, s, vt, _ = truncated_solve(augmented, jnp.zeros(augmented.shape[0]))
+        data_rows = u[:n_coeff, :]
+        n_eff = jnp.sum(data_rows * data_rows)
+        sensitivity = (vt.T * jnp.where(
+            s > s[0] * max(augmented.shape) * jnp.finfo(jnp.float64).eps,
+            1.0 / jnp.maximum(s, s[0] * max(augmented.shape) * jnp.finfo(jnp.float64).eps),
+            0.0,
+        )) @ data_rows.T / scale
+        sigma = flux * jnp.sqrt(
+            jnp.maximum(jnp.einsum("ij,ij->i", sensitivity, sensitivity), 0.0)
+        )
+
+        residual = a_matrix @ flux - b_vector
+        rss = (residual @ residual) * scale * scale
+        return flux, sigma, n_eff, rss / n_coeff, used
+
+    _SOLVER = solve
+    return solve
+
+
 def reconstruct(
     coefficients: np.ndarray,
     packed_cholesky: np.ndarray,
-    kind: str,
+    operator: Tuple[np.ndarray, np.ndarray, np.ndarray],
     *,
-    n_points: int = XP_N_POINTS,
+    eps: Optional[float] = None,
+    slope: Optional[float] = None,
+    use_offset: Optional[bool] = None,
+    label: str = "xp",
 ) -> Reconstruction:
-    """Invert one instrument's coefficients to a smooth ``f_lambda``.
+    """Invert one instrument's coefficients on its operator grid.
 
-    Curvature regularisation: minimise ``|L^-1 (c - P f)|^2 + mu |D2 f|^2`` on a
-    grid of ``n_points`` samples spanning the instrument's own range.  ``D2`` is
-    the second difference, so the penalty is on curvature and a straight-line
-    spectrum is free.
+    ``operator`` is ``(matrix, offset, wavelength_angstrom)``, from
+    :func:`ssm.xp_projection.build_operator` or :func:`load_operator`.
 
-    ``mu`` is chosen by **generalised cross-validation**,
+    The fitted parameter is ``x = ln f`` and the objective is
 
-        GCV(mu) = (|z - X f|^2 / n) / (1 - tr(H)/n)^2 ,   H = X (X^T X + mu D2^T D2)^-1 X^T,
+        | L_C^-1 (P e^x - c + c0) |^2  +  mu | D2 x |^2  +  nu | D1 x |^2 ,
 
-    rather than by the discrepancy principle.  The discrepancy principle was
-    tried first and is the wrong tool here: when the coefficients can be fit
-    exactly -- which they can, since 51 coefficients against 128 unknowns leaves
-    the fit nearly unconstrained -- the target chi^2 is reached at mu -> 0, so
-    the smoothness term never acts and the null space fills with grid-scale
-    oscillation.  GCV has a genuine interior minimum and drives mu -> 0 *out* of
-    contention, because the effective degrees of freedom collapse toward zero.
+    solved by Gauss-Newton in JAX (see :func:`_jitted_solver`), with each step an
+    augmented least-squares problem solved through a truncated SVD -- ``A^T A`` is
+    never formed, because ``A`` has condition number ~3e9 and its normal equations
+    in double precision are round-off.  Steps are halved until the true objective
+    decreases.  The covariance is inflated by ``1e-6 c_i^2`` on the diagonal
+    before whitening (see ``_JITTER``).
+
+    ``use_offset`` selects whether the operator's affine constant is subtracted.
+    It defaults to ``ModelConfig().xp_use_offset``, which is ``False``: the
+    constant belongs to simulated coefficient space, and the archive's
+    coefficients do not carry it.
     """
-    projection = load_projection(kind)
-    n_coeff = projection.n_coeff
-    lo_angstrom, hi_angstrom = XP_RANGES[kind]
+    matrix, offset, lam_angstrom = operator
+    n_coeff, n_points = matrix.shape
 
-    factor = unpack_lower(np.asarray(packed_cholesky)[None, :], n_coeff)[0]
-    lam_angstrom = np.asarray(projection.wavelength_angstrom, dtype=float)
-    valid = (lam_angstrom >= lo_angstrom) & (lam_angstrom <= hi_angstrom)
-    if valid.sum() < n_points:
-        raise ValueError(f"{kind}: only {int(valid.sum())} grid points in range")
+    if use_offset is None:
+        use_offset = ModelConfig().xp_use_offset
+    if not use_offset:
+        offset = np.zeros_like(offset)
+    if eps is None:
+        eps = XP_EPS_DEFAULT.get(label, 1.0)
+    if slope is None:
+        slope = XP_SLOPE_DEFAULT.get(label, 1.0e-2)
 
-    # Fold the model flux unit into the operator, so the unknown is the quantity
-    # the axis shows (1e-18 W m^-2 nm^-1).  Otherwise P has entries of order
-    # 1e17 and the normal equations are numerically meaningless.
-    design = (projection.matrix[:, valid] * FLUX_UNIT_W_M2_NM) @ _resample_matrix(
-        int(valid.sum()), n_points
+    import jax.numpy as jnp
+
+    solve = _jitted_solver()
+    flux, sigma, n_eff, chi2, used = solve(
+        jnp.asarray(coefficients, dtype=jnp.float64),
+        jnp.asarray(packed_cholesky, dtype=jnp.float64),
+        jnp.asarray(matrix, dtype=jnp.float64),
+        jnp.asarray(offset, dtype=jnp.float64),
+        jnp.asarray(_second_difference(n_points), dtype=jnp.float64),
+        jnp.asarray(_first_difference(n_points), dtype=jnp.float64),
+        jnp.asarray(float(eps), dtype=jnp.float64),
+        jnp.asarray(float(slope), dtype=jnp.float64),
+        jnp.asarray(_JITTER, dtype=jnp.float64),
+        jnp.asarray(_JITTER_ABS, dtype=jnp.float64),
     )
-    whitened = np.linalg.solve(factor, design)
-    target_vector = np.linalg.solve(factor, np.asarray(coefficients, dtype=float))
+    flux = np.asarray(flux)
+    sigma = np.asarray(sigma)
+    chi2 = float(chi2)
+    n_eff = float(n_eff)
+    iterations = int(used)
 
-    gram = whitened.T @ whitened
-    rhs = whitened.T @ target_vector
-    second = _second_difference(n_points)
-
-    # Tikhonov as an *augmented* least-squares problem, not as a normal equation.
-    # Forming X^T X and inverting it is hopeless here: the whitened design has a
-    # condition number around 1e17 (the operator maps 1e-18 W m^-2 nm^-1 to
-    # coefficients of order one and the coefficient covariance is itself nearly
-    # singular), so `inv(gram + mu*D)` returned noise for every mu.  Stacking the
-    # penalty under the design and calling `lstsq` is backward-stable at any mu.
-    scale = float(np.mean(np.diag(gram))) or 1.0
-    penalty_rows = np.sqrt(1.0 / scale) * second
-    design_rows = whitened / np.sqrt(scale)
-    augmented_target = target_vector
-
-    def solve(mu: float):
-        a = np.vstack([design_rows, np.sqrt(mu) * penalty_rows])
-        b = np.concatenate([augmented_target, np.zeros(second.shape[0])])
-        flux, *_ = np.linalg.lstsq(a, b, rcond=None)
-        residual = target_vector - whitened @ flux
-        return flux, float(residual @ residual)
-
-    def chi2_of(mu: float) -> float:
-        return solve(mu)[1]
-
-    # Discrepancy principle: chi^2 increases monotonically with mu, from ~0 (the
-    # fit interpolates) to |z|^2 (the fit is forced flat).  Bisect in log(mu) for
-    # the crossing.  GCV was tried first and cannot work when the coefficients are
-    # fewer than the grid points: its minimum is exactly at the interpolating
-    # mu -> 0, which is how the RP reconstructions came out swinging over +/-1e5.
-    target_chi2 = float(n_coeff)
-    lo, hi = -30.0, 20.0
-    for _ in range(120):
-        mid = 0.5 * (lo + hi)
-        if chi2_of(10.0**mid) > target_chi2:
-            hi = mid
-        else:
-            lo = mid
-        if hi - lo < 1e-4:
-            break
-    mu = 10.0**lo
-    flux, rss = solve(mu)
-
-    regularised = gram + mu * scale * (second.T @ second)
-    inverse = np.linalg.inv(regularised)
-    covariance = inverse @ gram @ inverse
-    sigma = np.sqrt(np.maximum(np.diag(covariance), 0.0))
-    n_eff = float(np.trace(inverse @ gram))
-
-    lam_coarse = np.interp(
-        np.linspace(0.0, 1.0, n_points),
-        np.linspace(0.0, 1.0, int(valid.sum())),
-        lam_angstrom[valid],
-    )
+    failed = not np.all(np.isfinite(flux)) or chi2 > 1.0e4
+    if failed:
+        log.warning("%s: reconstruction failed (chi2/n = %.3g)", label, chi2)
+    elif iterations >= _GN_ITERATIONS:
+        # The step never settled: this answer is one iteration short, not a
+        # converged one.  Worth saying out loud -- the panels once showed a
+        # chi2 that rose with weaker damping precisely because nobody noticed.
+        log.warning(
+            "%s: Gauss-Newton used the whole budget (%d steps); not converged",
+            label, iterations,
+        )
     return Reconstruction(
-        lam_um=lam_coarse / 1.0e4,
-        flux=np.asarray(flux, dtype=float),
-        sigma=np.asarray(sigma, dtype=float),
+        lam_um=lam_angstrom / 1.0e4,
+        flux=np.full(n_points, np.nan) if failed else flux,
+        sigma=np.full(n_points, np.nan) if failed else sigma,
         n_eff=n_eff,
-        chi2=rss / n_coeff,
-        mu=mu,
+        chi2=chi2,
+        mu=float(eps),
+        nu=float(slope),
+        iterations=iterations,
+    )
+
+
+#: Instrument -> (digest of P, H).  ``H`` depends only on the operator and the
+#: weight, so it is built once per process and reused for every star.
+_TIKHONOV_CACHE: Dict[Tuple[float, bytes], np.ndarray] = {}
+
+
+def tikhonov_inverse(operator, eps) -> np.ndarray:
+    """``H`` such that ``f = H c`` minimises ``|P f - c|^2 + eps |f|^2``.
+
+    One matrix per instrument, identical for every star and independent of the
+    per-star covariance: this is the DR4 external-calibration construction, and
+    the reason its bias is the same for a bright and a faint star rather than
+    following each star's own uncertainties.
+
+    Computed through the SVD of ``P``, not as ``(P^T P + eps I)^-1 P^T``.  The two
+    agree exactly for ``eps > 0``, but forming ``P^T P`` squares a condition
+    number of ~1e9, which costs half of the available double-precision digits.
+    With ``P = U S V^T`` the solution is ``V diag(s / (s^2 + eps)) U^T``, which is
+    also the minimum-norm member of the solution set.
+
+    The cache is keyed on the operator's own bytes rather than on ``label``: the
+    label is a convenience, and two operators that differ but share a shape must
+    not share an inverse.
+    """
+    import hashlib
+
+    matrix = np.ascontiguousarray(np.asarray(operator[0], dtype=float))
+    digest = hashlib.blake2b(matrix.tobytes(), digest_size=8).digest()
+    key = (float(eps), digest)
+    cached = _TIKHONOV_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    u, s, vt = np.linalg.svd(matrix * FLUX_UNIT_W_M2_NM, full_matrices=False)
+    inverse = (vt.T * (s / (s * s + float(eps)))) @ u.T
+    _TIKHONOV_CACHE[key] = inverse
+    return inverse
+
+
+def tikhonov_reconstruct(
+    coefficients: np.ndarray,
+    packed_cholesky: np.ndarray,
+    operator: Tuple[np.ndarray, np.ndarray, np.ndarray],
+    *,
+    eps: Optional[float] = None,
+    use_offset: Optional[bool] = None,
+    label: str = "xp",
+) -> Reconstruction:
+    """The DR4 pseudo-inverse spectrum, and the ``chi2/n`` it achieves.
+
+    No error estimate is propagated (``sigma`` is ``nan``) and there is no
+    effective-sample count: this solution has neither, which is one of its
+    drawbacks.  ``chi2/n`` is computed the same way as for
+    :func:`reconstruct` -- through the star's covariance -- so the two numbers are
+    directly comparable, even though the covariance plays no part in producing
+    this curve.
+    """
+    matrix, offset, lam_angstrom = operator
+    n_coeff, n_points = matrix.shape
+
+    if use_offset is None:
+        use_offset = ModelConfig().xp_use_offset
+    if not use_offset:
+        offset = np.zeros_like(offset)
+    if eps is None:
+        eps = TIKHONOV_EPS_DEFAULT.get(label, 0.0)
+
+    target = np.asarray(coefficients, dtype=float) - offset
+    flux = tikhonov_inverse(operator, eps) @ target
+
+    residual = (np.asarray(matrix, dtype=float) * FLUX_UNIT_W_M2_NM) @ flux - target
+    whitened = covariance_whitening(packed_cholesky, n_coeff) @ residual
+    return Reconstruction(
+        lam_um=lam_angstrom / 1.0e4,
+        flux=flux,
+        sigma=np.full(n_points, np.nan),
+        n_eff=float("nan"),
+        chi2=float(whitened @ whitened / n_coeff),
+        mu=float(eps),
+        nu=0.0,
+        iterations=0,
     )
 
 
 # ---------------------------------------------------------------------------
 # The panel
 # ---------------------------------------------------------------------------
-def _parameter_label(data: Dict[str, np.ndarray]) -> str:
+
+def band_ab_magnitude(data: Dict[str, np.ndarray], bandset: BandSet, name: str):
+    """``(mag, error)`` of a band in AB magnitudes, or ``None`` if unmeasured.
+
+    The catalogue may report the band as a flux (nanomaggies), an AB magnitude or
+    a Vega magnitude; all three are normalised to AB here so the panel can quote
+    a single, well-defined number.
+    """
+    names = list(bandset.names)
+    if name not in names:
+        return None
+    j = names.index(name)
+    if not bool(np.asarray(data["mask"])[j]):
+        return None
+    space = int(np.asarray(bandset.space)[j])
+    offset = float(np.asarray(bandset.ab_offset)[j])
+    value = float(np.asarray(data["value"])[j])
+    error = float(np.asarray(data["error"])[j])
+    if space == SPACE_FLUX:
+        if value <= 0 or not np.isfinite(value):
+            return None
+        f_nu = value * 1.0e-9            # nanomaggies -> Jy
+        magnitude = -2.5 * np.log10(f_nu / AB_ZERO_JY)
+        return magnitude, 0.4 * np.log(10.0) * error / value
+    if space == SPACE_VEGA:
+        return value + offset, error
+    return value, error
+
+def _parameter_label(data: Dict[str, np.ndarray], bandset: BandSet) -> str:
     mean = np.asarray(data["prior_mean"], dtype=float)
     teff = 5000.0 * np.exp(mean[0] / 5.0)
     text = (
@@ -309,12 +664,69 @@ def _parameter_label(data: Dict[str, np.ndarray]) -> str:
     )
     parallax = data.get("parallax")
     error = data.get("parallax_error")
-    if parallax is not None and np.isfinite(parallax):
+    usable = bool(data.get("use_parallax", True))
+    if parallax is not None and np.isfinite(parallax) and usable and parallax != 0.0:
         if error is not None and np.isfinite(error):
             text += "\n" + rf"$\varpi = {parallax:.3f} \pm {error:.3f}\,\mathrm{{mas}}$"
         else:
             text += "\n" + rf"$\varpi = {parallax:.3f}\,\mathrm{{mas}}$"
+    g_band = band_ab_magnitude(data, bandset, "gaia_G")
+    if g_band is not None:
+        # Gaia quotes its internal precision for G, which is a few tenths of a
+        # millimagnitude; show enough digits that the error is not printed as 0.00.
+        decimals = 3 if g_band[1] < 0.01 else 2
+        text += (
+            "\n"
+            + rf"$G = {g_band[0]:.{decimals}f} \pm {g_band[1]:.{decimals}f}\,\mathrm{{mag}}$"
+        )
     return text
+
+
+def coefficient_zscores(data: Dict[str, np.ndarray], kind: str, rec: "Reconstruction") -> np.ndarray:
+    """``z_i = (c_i - (P f)_i) / sigma_i`` for one instrument.
+
+    The recovered spectrum is projected back into coefficient space, the residual
+    is taken against the measured coefficients, and each is divided by the
+    standard deviation the archive claims for it.  With no regularisation every
+    z-score would be zero; whatever is left is what the prior is pulling on.
+
+    ``sigma_i`` is the diagonal of the published covariance, rebuilt from its
+    packed Cholesky factor, so it is the uncertainty the data actually quote --
+    not the inflated one the solver uses.
+    """
+    coefficients = np.asarray(data[f"c_{kind}"], dtype=float)
+    factor = unpack_lower(
+        np.asarray(data[f"chol_{kind}"], dtype=float)[None, :], coefficients.size
+    )[0]
+    sigma = np.sqrt(np.maximum(np.einsum("ij,ij->i", factor, factor), 1e-300))
+
+    matrix, offset, _ = load_operator(kind)
+    if not ModelConfig().xp_use_offset:
+        offset = np.zeros_like(offset)
+    predicted = matrix @ (np.asarray(rec.flux, dtype=float) * FLUX_UNIT_W_M2_NM) + offset
+    return (coefficients - predicted) / sigma
+
+
+def _draw_zscores(axis, series) -> None:
+    """Stems from zero for each instrument, stacked along one index axis."""
+    start = 0
+    boundaries = []
+    for colour, label, z in series:
+        index = np.arange(start, start + z.size)
+        finite = np.isfinite(z)
+        axis.vlines(index[finite], 0.0, z[finite], color=colour, lw=0.8, alpha=0.9)
+        axis.plot(index[finite], z[finite], ".", ms=2.6, color=colour, label=label)
+        start += z.size
+        boundaries.append(start - 0.5)
+
+    axis.axhline(0.0, color="k", lw=0.8, ls=":")
+    for boundary in boundaries[:-1]:
+        axis.axvline(boundary, color="0.6", lw=0.7, ls="--")
+    axis.set_xlim(-1.0, start)
+    axis.set_xlabel("coefficient index  (BP then RP)", fontsize=7)
+    axis.set_ylabel(r"$(c_i - (P\hat f)_i)/\sigma_i$", fontsize=7)
+    axis.tick_params(labelsize=6.5)
+    axis.grid(alpha=0.2, lw=0.4)
 
 
 def plot_star(
@@ -325,6 +737,9 @@ def plot_star(
     bandset: Optional[BandSet] = None,
     title: str = "",
     show_xp: bool = True,
+    show_z: bool = True,
+    reconstructions: Optional[Dict[str, "Reconstruction"]] = None,
+    tikhonov: Optional[Dict[str, "Reconstruction"]] = None,
 ):
     """Draw one star's measured SED; returns ``(figure, axis)``.
 
@@ -332,6 +747,20 @@ def plot_star(
     ``parallax_error``, ``prior_mean`` and, for XP, ``c_bp``/``chol_bp``/
     ``has_xp_bp`` and the RP equivalents.  ``model`` is optional and is called as
     ``model(ax, lam_um)`` to draw whatever forward model the caller has.
+
+    ``reconstructions`` optionally supplies already-solved curves keyed by
+    instrument (``"bp"``, ``"rp"``); pass them to guarantee that what the panel
+    shows is exactly what the caller measured, and to solve each star once.
+
+    ``tikhonov`` optionally supplies the DR4 pseudo-inverse curve for the same
+    instruments, drawn in a neighbouring hue at 70% opacity: no error band (that
+    solution has none) and no band fill, so only the line is compared. Where that
+    curve goes negative it simply disappears from the logarithmic axis, which is
+    itself worth seeing.
+
+    When the figure is created here, a lower panel one third of the main height
+    shows the coefficient z-scores -- how hard the regularisation is pulling on
+    each coefficient.  ``show_z=False`` suppresses it.
     """
     import matplotlib.pyplot as plt
 
@@ -339,8 +768,15 @@ def plot_star(
 
     bandset = bandset or load_band_set()
     own_figure = ax is None
+    zaxis = None
     if own_figure:
-        fig, ax = plt.subplots(figsize=(7.0, 4.8))
+        if show_z:
+            fig, (ax, zaxis) = plt.subplots(
+                2, 1, figsize=(7.0, 6.4),
+                gridspec_kw={"height_ratios": [3, 1], "hspace": 0.38},
+            )
+        else:
+            fig, ax = plt.subplots(figsize=(7.0, 4.8))
     else:
         fig = ax.figure
 
@@ -351,10 +787,18 @@ def plot_star(
 
     # BP and RP are separate measurements over separate ranges; they overlap
     # between 640 and 680 nm, where they should agree.
+    solved: Dict[str, "Reconstruction"] = {}
     for kind, colour in (("bp", "#1f5fbf"), ("rp", "#c02020")):
         if not show_xp or not bool(data.get(f"has_xp_{kind}", False)):
             continue
-        rec = reconstruct(data[f"c_{kind}"], data[f"chol_{kind}"], kind)
+        supplied = (reconstructions or {}).get(kind)
+        rec = (
+            supplied
+            if supplied is not None
+            else reconstruct(
+                data[f"c_{kind}"], data[f"chol_{kind}"], load_operator(kind), label=kind
+            )
+        )
         ax.fill_between(
             rec.lam_um,
             rec.flux - rec.sigma,
@@ -367,6 +811,17 @@ def plot_star(
         )
         lo = rec.lam_um.min() if lo is None else min(lo, rec.lam_um.min())
         hi = rec.lam_um.max() if hi is None else max(hi, rec.lam_um.max())
+        solved[kind] = rec
+
+    for kind, shade in (("bp", "#7a4fc0"), ("rp", "#d9791f")):
+        alternative = (tikhonov or {}).get(kind)
+        if alternative is None:
+            continue
+        ax.plot(
+            alternative.lam_um, alternative.flux, color=shade, lw=1.2,
+            alpha=0.7, zorder=2,
+            label=rf"Tikhonov {kind.upper()} ($\epsilon={alternative.mu:g}$)",
+        )
 
     if points["lam_um"].size:
         ax.errorbar(
@@ -396,12 +851,25 @@ def plot_star(
     ax.tick_params(labelsize=7)
     ax.grid(alpha=0.2, which="both", lw=0.4)
     ax.text(
-        0.03, 0.97, _parameter_label(data), transform=ax.transAxes,
-        va="top", ha="left", fontsize=6.5,
+        0.50, 0.02, _parameter_label(data, bandset), transform=ax.transAxes,
+        va="bottom", ha="center", fontsize=6.5,
         bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.85),
     )
     if title:
         ax.set_title(title, fontsize=8)
+
+    if zaxis is not None:
+        series = []
+        for kind, colour in (("bp", "#1f5fbf"), ("rp", "#c02020")):
+            rec = solved.get(kind)
+            if rec is None or not np.all(np.isfinite(rec.flux)):
+                continue
+            series.append((colour, kind.upper(), coefficient_zscores(data, kind, rec)))
+        if series:
+            _draw_zscores(zaxis, series)
+        else:
+            zaxis.axis("off")
+
     if own_figure:
         fig.tight_layout()
     return fig, ax
@@ -412,7 +880,7 @@ def star_data(obs: Dict[str, np.ndarray], index: int) -> Dict[str, np.ndarray]:
     out = {}
     for key in (
         "value", "error", "mask", "parallax", "parallax_error", "prior_mean",
-        "c_bp", "chol_bp", "has_xp_bp", "c_rp", "chol_rp", "has_xp_rp",
+        "use_parallax", "c_bp", "chol_bp", "has_xp_bp", "c_rp", "chol_rp", "has_xp_rp",
     ):
         if key in obs:
             out[key] = np.asarray(obs[key][index])
