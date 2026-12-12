@@ -26,7 +26,7 @@ def _setup(**kw):
 
 def test_the_adopted_defaults_are_the_a3_variant():
     cfg = ModelConfig()
-    assert cfg.smooth_nn_only and cfg.smooth_lambda_1 == pytest.approx(0.1)
+    assert cfg.smooth_nn_only and cfg.smooth_lambda_1 == pytest.approx(1.0)
     assert cfg.smooth_lambda_2 == pytest.approx(1.0e-4)
 
 

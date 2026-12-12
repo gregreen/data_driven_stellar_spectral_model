@@ -373,7 +373,7 @@ class ModelConfig:
     #: log g response and validation loss are unchanged.  1e-2 does ~6 %.  Combined
     #: with a 10x curvature weight (1e-3) the model no longer learns the log g
     #: dependence (giants ~300x too faint): keep ``smooth_lambda_2`` at 1e-4.
-    smooth_lambda_1: float = 1.0e-1
+    smooth_lambda_1: float = 1.0
     #: Apply the smoothness penalties (in wavelength and in stellar type) to the
     #: network's departure from the blackbody only, not to baseline + network.
     #: The blackbody is the physical prior shape and should cost nothing.  It made
