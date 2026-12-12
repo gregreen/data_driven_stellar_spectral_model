@@ -150,12 +150,24 @@ def information_map(gp, cfg, bandset, obs, latent, indices, weights=None, *, bat
     )
 
 
-def penalty_hessian(cfg, n_wave: int) -> np.ndarray:
+def penalty_hessian(cfg, lam) -> np.ndarray:
     """Hessian of the curve's penalties (as they appear in the training loss)."""
-    d2 = np.diff(np.eye(n_wave), 2, axis=0)
+    lam = np.asarray(lam, dtype=float)
+    n_wave = len(lam)
+    dln = np.diff(np.log(lam))
+    extent = dln.sum()
+    d1 = np.diff(np.eye(n_wave), 1, axis=0) / dln[:, None]
+    d2 = np.diff(np.eye(n_wave), 2, axis=0) / dln[1:, None] ** 2
+    d2_index = np.diff(np.eye(n_wave), 2, axis=0)
+    block = (
+        2.0 * cfg.smooth_ln_r0 / (n_wave - 2) * d2_index.T @ d2_index
+        + 2.0 * cfg.smooth_r_lambda_1 / extent * d1.T @ (d1 * dln[:, None])
+        + 2.0 * cfg.smooth_r_lambda_2 / extent * d2.T @ (d2 * dln[1:, None])
+    )
     h = np.zeros((2 * n_wave, 2 * n_wave))
-    h[:n_wave, :n_wave] = 2.0 * cfg.smooth_ln_r0 / (n_wave - 2) * d2.T @ d2
-    h[n_wave:, n_wave:] = 2.0 * cfg.l2_dln_r / n_wave * np.eye(n_wave)
+    h[:n_wave, :n_wave] = block
+    h[n_wave:, n_wave:] = block - 2.0 * cfg.smooth_ln_r0 / (n_wave - 2) * d2_index.T @ d2_index
+    h[n_wave:, n_wave:] += 2.0 * cfg.l2_dln_r / n_wave * np.eye(n_wave)
     return h
 
 
@@ -172,7 +184,7 @@ def posterior_sigma(information: Information, cfg, prior_sigma: float = 2.0) -> 
     """
     n_wave = len(information.lam)
     total = sum(information.info.values())
-    hess = total + penalty_hessian(cfg, n_wave)
+    hess = total + penalty_hessian(cfg, information.lam)
     hess = 0.5 * (hess + hess.T) + np.eye(2 * n_wave) / (prior_sigma**2 * information.n_total)
     cov = np.linalg.inv(hess) / information.n_total
     mm = np.kron(np.eye(2), _normalisation_matrix(information.lam))
@@ -287,3 +299,61 @@ def feature_test(gp, gp_smooth, cfg, bandset, obs, latent, indices, *, refit_ste
         k: ({kk: np.concatenate(vv) for kk, vv in v.items()} if isinstance(v, dict) else np.concatenate(v))
         for k, v in out.items()
     }
+
+
+# ---------------------------------------------------------------------------
+# Comparing runs
+# ---------------------------------------------------------------------------
+def curve_metrics(run_dir, reference_dir=None, *, window_um=(2.5, 5.4), median_dex: float = 0.12) -> dict:
+    """Numbers for comparing the extinction curves of runs (cheap: no stars needed).
+
+    ``feature_*``: peak ``|curve - its median-filtered self|`` in the IR window, and
+    its value in the two places the ``v9`` run has its bumps (4.0 um for ``ln R0``,
+    3.9 um for ``dln R``).  ``rough_*``: rms of the same quantity over the whole grid.
+    ``optical_*``: rms change of the curve against ``reference_dir`` over 0.4-1.0 um.
+    ``zp_*``: the zero points of the 3-5 um bands.  Plus the history's final numbers.
+    """
+    import json
+    from pathlib import Path
+
+    from .config import ModelConfig, WavelengthGrid
+    from .filters import load_band_set
+    from .train import load_global
+
+    def load(path):
+        path = Path(path)
+        bandset = load_band_set()
+        cfg = ModelConfig.load(path / "config.json")
+        grid = WavelengthGrid(lam=bandset.lam, dlam=bandset.dlam)
+        return cfg, bandset, load_global(path / "params.npz", cfg, bandset, grid)
+
+    cfg, bandset, gp = load(run_dir)
+    lam = np.asarray(bandset.lam)
+    um = lam / 1e4
+    out = {}
+    for tag, curve, centre in (("ln_r0", np.asarray(gp.ln_r0), 4.0), ("dln_r", np.asarray(gp.dln_r), 3.9)):
+        feature, _ = feature_vector(curve, lam, window_um, median_dex)
+        near = np.abs(um - centre) < 0.25
+        out[f"feature_{tag}_peak"] = float(np.abs(feature).max())
+        out[f"feature_{tag}_near"] = float(np.abs(feature[near]).max())
+        hp = curve - feature_vector(curve, lam, (0.0, 1e3), median_dex)[1]
+        out[f"rough_{tag}"] = float(np.sqrt(np.mean(hp**2)))
+    names = list(bandset.names)
+    for band in ("glimpse_3.6", "glimpse_4.5", "unwise_W1", "unwise_W2"):
+        if band in names:
+            out[f"zp_{band}"] = float(np.asarray(gp.zp)[names.index(band)])
+    if reference_dir is not None:
+        _, _, ref = load(reference_dir)
+        optical = (um > 0.4) & (um < 1.0)
+        out["optical_d_ln_r0"] = float(np.sqrt(np.mean((np.asarray(gp.ln_r0) - np.asarray(ref.ln_r0))[optical] ** 2)))
+        out["optical_d_dln_r"] = float(np.sqrt(np.mean((np.asarray(gp.dln_r) - np.asarray(ref.dln_r))[optical] ** 2)))
+        out["ir_d_ln_r0"] = float(np.sqrt(np.mean((np.asarray(gp.ln_r0) - np.asarray(ref.ln_r0))[um > 2.5] ** 2)))
+    history = json.load(open(Path(run_dir) / "history.json"))
+    tail = history[-200:]
+    val = [r["val_loss"] for r in history if "val_loss" in r]
+    out["val_loss"] = float(val[-1]) if val else float("nan")
+    for key in ("loss", "pen_extinction", "dev_photometry", "dev_xp_bp", "dev_xp_rp"):
+        out[key] = float(np.mean([r[key] for r in tail if key in r]))
+    out["rejected"] = int(sum(r.get("rejected", 0) for r in history))
+    out["steps"] = len(history)
+    return out

@@ -400,7 +400,17 @@ class ModelConfig:
     #: are averages over stars, so a subsample is unbiased and its noise averages
     #: out over steps; this keeps the cost proportional to the batch size.
     smooth_fraction: float = 0.125
+    #: The old penalty: second differences in pixel units, which scale as h^2 f''
+    #: and make the penalty on a narrow bump negligible (~1e-7 of the loss).  Kept
+    #: only so that the control run of the extinction sweep reproduces earlier
+    #: runs; the physical-unit terms below replace it.
     smooth_ln_r0: float = 1.0e-2
+    #: Slope and curvature penalties on ``ln R0(lambda)`` and ``dln R(lambda)``,
+    #: integrals over ln(lambda) divided by the grid extent (as for the spectrum).
+    #: A bump of amplitude 0.9 and width 0.02 in ln(lambda) has P1 ~ 12 and P2 ~ 5e4;
+    #: a broad feature of amplitude 0.3 and width 0.3 only 0.09 and 1.5.
+    smooth_r_lambda_1: float = 0.0
+    smooth_r_lambda_2: float = 0.0
     l2_dln_r: float = 1.0e-2
     sigma_zp: float = 0.02
     sigma_shape: float = 0.05

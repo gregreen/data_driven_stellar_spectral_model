@@ -136,6 +136,30 @@ def _lambda_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_s
     return p1, p2
 
 
+def curve_roughness(curve, lam):
+    """``(P1, P2)`` of one extinction-curve vector (``ln R0`` or ``dln R``) on ``lam``.
+
+    The same integrals over ``ln lambda``, divided by the extent of the grid, as
+    :func:`_lambda_smoothness`, so the weights do not depend on the grid spacing.
+    """
+    dln = jnp.diff(jnp.log(lam))
+    extent = jnp.sum(dln)
+    slope = jnp.diff(curve) / dln
+    p1 = jnp.sum(slope**2 * dln) / extent
+    curvature = (curve[2:] - 2.0 * curve[1:-1] + curve[:-2]) / dln[1:] ** 2
+    p2 = jnp.sum(curvature**2 * dln[1:]) / extent
+    return p1, p2
+
+
+def _curve_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet):
+    """The roughness penalty of ``ln R0`` and ``dln R`` in wavelength."""
+    total = 0.0
+    for curve in (gp.ln_r0, gp.dln_r):
+        p1, p2 = curve_roughness(curve, bandset.lam)
+        total = total + cfg.smooth_r_lambda_1 * p1 + cfg.smooth_r_lambda_2 * p2
+    return total
+
+
 def _theta_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_sub):
     """``(D1, D2)``: how the spectrum varies with stellar type.
 
@@ -224,6 +248,7 @@ def regularization_terms(
         "smoothness": sum(smooth.values()),
         "extinction": (
             cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
+            + _curve_smoothness(gp, cfg, bandset)
             + cfg.l2_dln_r * jnp.mean(gp.dln_r**2)
             # the learned dust-map scales (index 0 is a placeholder)
             + 0.5
