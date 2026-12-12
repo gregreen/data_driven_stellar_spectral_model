@@ -41,7 +41,7 @@ from .config import MODELS_DIR, ModelConfig, PLOT_DIR, WavelengthGrid
 from .dataset import load_observations
 from .filters import BandSet, load_band_set
 from .latent import solve_batch, star_deviance_parts
-from .model import GlobalParams, init_global, initial_latent, intrinsic_ln_f
+from .model import GlobalParams, init_global, initial_latent, intrinsic_ln_f, network_ln_f
 from .network import l2_penalty
 from .star_panels import StarPanels
 from .subset import high_quality
@@ -83,6 +83,17 @@ PENALTY_GROUPS = (
 )
 
 
+def smoothness_ln_f(gp: GlobalParams, theta, cfg: ModelConfig, lam):
+    """The function the smoothness penalties see: ``ln F`` or just the network's part.
+
+    With ``cfg.smooth_nn_only`` the blackbody baseline is excluded, so the physical
+    shape is free and only the learned departure from it is regularized.
+    """
+    if cfg.smooth_nn_only:
+        return network_ln_f(gp, theta, cfg)
+    return intrinsic_ln_f(gp, theta, cfg, lam)
+
+
 def _spectrum_batch(gp: GlobalParams, theta, cfg: ModelConfig, bandset: BandSet):
     """Intrinsic spectra of a batch of stellar parameters, shape ``(S, n_grid)``.
 
@@ -94,7 +105,7 @@ def _spectrum_batch(gp: GlobalParams, theta, cfg: ModelConfig, bandset: BandSet)
     also makes them pure functions of ``theta``, which is what the theta terms
     below assume.
     """
-    return jax.vmap(lambda t: intrinsic_ln_f(gp, t, cfg, bandset.lam))(theta)
+    return jax.vmap(lambda t: smoothness_ln_f(gp, t, cfg, bandset.lam))(theta)
 
 
 def _lambda_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_sub):
@@ -147,7 +158,7 @@ def _theta_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_su
     extent = jnp.sum(dln)
 
     def gradient_norm(theta):
-        jac = jax.jacfwd(lambda t: intrinsic_ln_f(gp, t, cfg, lam))(theta)
+        jac = jax.jacfwd(lambda t: smoothness_ln_f(gp, t, cfg, lam))(theta)
         return jnp.sqrt(jnp.sum(jac**2 * dln[:, None], axis=0) / extent)
 
     def per_star(theta):

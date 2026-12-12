@@ -62,14 +62,9 @@ def smoothing_matrix(lam, lam0_um: float, sigma: float) -> np.ndarray:
 
 
 def ir_roughness(y, lam) -> tuple:
-    """(rms, peak-to-peak) of ``y`` above 1.5 um after removing a straight line in ln lambda."""
-    sel = lam >= IR_LAM_UM * 1.0e4
-    x = np.log(lam[sel])
-    out = []
-    for row in np.atleast_2d(y):
-        resid = row[sel] - np.polyval(np.polyfit(x, row[sel], 1), x)
-        out.append((resid.std(), np.ptp(resid)))
-    return tuple(np.mean(out, axis=0))
+    from ssm.ir_metrics import ir_roughness as shared
+
+    return shared(y, lam, IR_LAM_UM)
 
 
 def host_arrays(obs):

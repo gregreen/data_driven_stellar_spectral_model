@@ -138,6 +138,12 @@ def init_global(
     )
 
 
+def network_ln_f(gp: GlobalParams, theta, cfg: ModelConfig):
+    """The network's part of ``ln F(theta)``: the departure from the blackbody."""
+    x = standardize_theta(theta, cfg.theta_mean, cfg.theta_scale)
+    return forward(gp.net, x, cfg.activation)
+
+
 def intrinsic_ln_f(gp: GlobalParams, theta, cfg: ModelConfig, lam):
     """``ln F_lambda(theta)``: the de-reddened spectrum at 1 kpc.
 
@@ -148,8 +154,7 @@ def intrinsic_ln_f(gp: GlobalParams, theta, cfg: ModelConfig, lam):
     """
     teff = 5000.0 * jnp.exp(theta[..., 0] / 5.0)
     baseline = planck_ln_f_lambda_jax(lam, teff)
-    x = standardize_theta(theta, cfg.theta_mean, cfg.theta_scale)
-    return baseline + forward(gp.net, x, cfg.activation)
+    return baseline + network_ln_f(gp, theta, cfg)
 
 
 def latent_ln_f(gp: GlobalParams, u, cfg: ModelConfig, lam):
