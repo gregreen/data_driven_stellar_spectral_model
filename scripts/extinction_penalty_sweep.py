@@ -39,6 +39,7 @@ def main() -> None:
     parser.add_argument("--add", nargs="*", default=[], metavar="NAME=L1,L2")
     parser.add_argument("--only", nargs="+", default=None)
     parser.add_argument("--prefix", default=PREFIX)
+    parser.add_argument("--suffix", default="", help="appended to each run name when summarizing (e.g. _s2 for pipeline runs)")
     parser.add_argument("--summarize-only", action="store_true")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
@@ -74,9 +75,9 @@ def main() -> None:
 
     rows = [("v9_s2", curve_metrics(base))]
     for name, (l1, l2) in variants.items():
-        run = MODELS_DIR / f"{args.prefix}_{name}"
+        run = MODELS_DIR / f"{args.prefix}_{name}{args.suffix}"
         if (run / "params.npz").exists():
-            rows.append((name, curve_metrics(run, MODELS_DIR / f"{args.prefix}_C0")))
+            rows.append((name, curve_metrics(run, MODELS_DIR / f"{args.prefix}_C0{args.suffix}")))
     cols = (("feature_ln_r0_near", "%7.3f"), ("feature_dln_r_near", "%7.3f"), ("feature_ln_r0_peak", "%7.3f"),
             ("feature_dln_r_peak", "%7.3f"), ("rough_ln_r0", "%7.3f"), ("rough_dln_r", "%7.3f"),
             ("optical_d_ln_r0", "%7.3f"), ("optical_d_dln_r", "%7.3f"), ("zp_glimpse_4.5", "%7.3f"),

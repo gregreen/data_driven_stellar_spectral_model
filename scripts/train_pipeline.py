@@ -35,6 +35,10 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--progress-every", type=int, default=2000)
     parser.add_argument("--val-every", type=int, default=100)
+    parser.add_argument("--smooth-r-lambda-1", type=float, default=None,
+                        help="slope penalty on ln R0 and dln R (default: the config's)")
+    parser.add_argument("--smooth-r-lambda-2", type=float, default=None,
+                        help="curvature penalty on ln R0 and dln R (default: the config's)")
     parser.add_argument("--only", choices=[name for name, _ in STAGES], nargs="+",
                         default=[name for name, _ in STAGES])
     args = parser.parse_args()
@@ -49,7 +53,14 @@ def main() -> None:
         if stage not in args.only:
             previous = MODELS_DIR / name
             continue
+        overrides = {
+            key: value
+            for key, value in (("smooth_r_lambda_1", args.smooth_r_lambda_1),
+                               ("smooth_r_lambda_2", args.smooth_r_lambda_2))
+            if value is not None
+        }
         cfg = ModelConfig(
+            **overrides,
             stage=stage,
             n_epochs=epochs,
             batch_size=args.batch_size,
