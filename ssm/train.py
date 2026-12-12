@@ -156,10 +156,16 @@ def _theta_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_su
     lam = bandset.lam
     dln = jnp.diff(jnp.log(lam))
     extent = jnp.sum(dln)
+    # One weight per grid point (the Jacobian has n_wave rows, ``dln`` only
+    # n_wave - 1): trapezoid weights in ln lambda, which sum to ``extent``.
+    # (This used a (n_wave - 1)-long vector against the n_wave-row Jacobian and
+    # could not run at all; the terms were off by default, so nobody noticed.)
+    weights = jnp.concatenate([dln[:1], 0.5 * (dln[:-1] + dln[1:]), dln[-1:]])
 
     def gradient_norm(theta):
         jac = jax.jacfwd(lambda t: smoothness_ln_f(gp, t, cfg, lam))(theta)
-        return jnp.sqrt(jnp.sum(jac**2 * dln[:, None], axis=0) / extent)
+        # the epsilon keeps the derivative of sqrt finite if a gradient is exactly zero
+        return jnp.sqrt(jnp.sum(jac**2 * weights[:, None], axis=0) / extent + 1.0e-12)
 
     def per_star(theta):
         n = gradient_norm(theta)

@@ -9,7 +9,12 @@ Used by the penalty experiments (``scripts/ir_penalty_sweep.py``,
                         what a Balmer series makes large -- the line sharpness that
                         a too-strong penalty destroys;
 * ``logg_response``     F(log g = 1.55) / F(log g = 4.4) at 0.6 um, a sanity check
-                        that the radius-log g dependence has been learned.
+                        that the radius-log g dependence has been learned;
+* ``feh_response``      F([Fe/H] = -1.5) / F([Fe/H] = 0) at 0.6 um for a solar-type
+                        dwarf: a penalty on the stellar-type gradient that flattens the
+                        model toward a featureless spectrum shows up here;
+* ``theta_d1_std``, ``theta_d2_mean``  the two stellar-type-gradient quantities the
+                        ``smooth_theta_*`` penalties act on, measured on 1024 stars.
 """
 
 from __future__ import annotations
@@ -84,6 +89,14 @@ def run_metrics(run_dir, *, n_stars: int = 2000, seed: int = 0) -> Dict[str, flo
     low = spectra([[5.0 * np.log(4383.0 / 5000.0), -0.67, 1.55, 0.0]])[0, i6]
     high = spectra([[5.0 * np.log(4383.0 / 5000.0), -0.67, 4.4, 0.0]])[0, i6]
 
+    solar = np.array([[0.0, 0.0, 4.4, 0.0]])
+    metal_poor = np.array([[0.0, -1.5, 4.4, 0.0]])
+    feh_response = float(np.exp(spectra(metal_poor)[0, i6] - spectra(solar)[0, i6]))
+
+    from .train import _theta_smoothness
+
+    d1, d2 = _theta_smoothness(gp, cfg, bandset, jnp.asarray(latent[pick[:1024]]))
+
     history = json.load(open(run_dir / "history.json"))
     tail = history[-200:]
     mean = lambda key: float(np.mean([r[key] for r in tail if key in r]))
@@ -93,6 +106,8 @@ def run_metrics(run_dir, *, n_stars: int = 2000, seed: int = 0) -> Dict[str, flo
         "ir_rms_stars": rms, "ir_ptp_stars": ptp, "ir_rms_ref": rms4, "ir_ptp_ref": ptp4,
         "hot_line_curvature": curvature_rms(hot, lam, 0.3, 0.4),
         "logg_response": float(np.exp(low - high)),
+        "feh_response": feh_response,
+        "theta_d1_std": float(np.std(np.asarray(d1))), "theta_d2_mean": float(np.mean(np.asarray(d2))),
         "loss": mean("loss"), "val_loss": float(val[-1]) if val else float("nan"),
         "dev_photometry": mean("dev_photometry"), "dev_xp_bp": mean("dev_xp_bp"), "dev_xp_rp": mean("dev_xp_rp"),
         "rejected": int(sum(r.get("rejected", 0) for r in history)),

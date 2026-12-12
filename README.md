@@ -619,7 +619,10 @@ warm-started from the last, with a warmup + cosine learning-rate schedule per st
 (`lr_schedule="cosine"`) and a checkpoint (`params.npz`, `latents.npz`,
 `history.json`, written atomically) at every progress step.  The validation split is
 a hash of the star's id, so the same stars are held out in every stage.  The
-curvature penalty `smooth_lambda_2` is 1e-4 (see the note in `ModelConfig`).
+spectrum is regularized by a slope penalty (`smooth_lambda_1` = 1e-1) and a curvature penalty
+(`smooth_lambda_2` = 1e-4) on the network's departure from the blackbody
+(`smooth_nn_only`); see the notes in `ModelConfig` for the sweeps behind them
+(`scripts/ir_penalty_sweep.py`).
 
 ### Progress figures
 

@@ -24,16 +24,22 @@ def _setup(**kw):
     return cfg, bandset, gp
 
 
-def test_by_default_the_penalties_see_baseline_plus_network():
-    cfg, bandset, gp = _setup()
+def test_the_adopted_defaults_are_the_a3_variant():
+    cfg = ModelConfig()
+    assert cfg.smooth_nn_only and cfg.smooth_lambda_1 == pytest.approx(0.1)
+    assert cfg.smooth_lambda_2 == pytest.approx(1.0e-4)
+
+
+def test_the_option_can_switch_back_to_baseline_plus_network():
+    cfg, bandset, gp = _setup(smooth_nn_only=False)
     theta = jnp.asarray([[0.1, 0.0, 4.0, 0.0]])
     lam = jnp.asarray(bandset.lam)
-    assert not cfg.smooth_nn_only
     assert np.allclose(train.smoothness_ln_f(gp, theta, cfg, lam), model.intrinsic_ln_f(gp, theta, cfg, lam))
 
 
 def test_network_only_excludes_the_blackbody():
-    cfg, bandset, gp = _setup(smooth_nn_only=True)
+    cfg, bandset, gp = _setup()
+    assert cfg.smooth_nn_only
     theta = jnp.asarray([[0.1, 0.0, 4.0, 0.0]])
     lam = jnp.asarray(bandset.lam)
     nn = train.smoothness_ln_f(gp, theta, cfg, lam)
@@ -75,3 +81,27 @@ def test_curvature_rms_sees_sharp_features_more_than_broad_ones():
     # curvature goes as k^2, so the ratio of rms values is (0.6 / 0.04)^2 = 225
     ratio = ir_metrics.curvature_rms(sharp, lam, 0.3, 0.6) / ir_metrics.curvature_rms(broad, lam, 0.3, 0.6)
     assert ratio > 100
+
+
+def test_the_theta_smoothness_terms_run_and_are_differentiable():
+    """They were off by default and had never been executed: a shape error crashed them."""
+    cfg, bandset, gp = _setup(smooth_theta_1=0.1, smooth_theta_2=0.1)
+    rng = np.random.default_rng(0)
+    u = jnp.asarray(np.column_stack([rng.normal(0, 0.3, 16), rng.normal(0, 0.3, 16),
+                                     rng.normal(4.2, 0.4, 16), rng.normal(0, 0.1, 16),
+                                     np.zeros(16), np.zeros(16), np.zeros(16)]), dtype=jnp.float32)
+    d1, d2 = train._theta_smoothness(gp, cfg, bandset, u)
+    assert d1.shape == (16,) and d2.shape == (16,)
+    assert np.all(np.isfinite(np.asarray(d1))) and np.all(np.isfinite(np.asarray(d2)))
+
+    terms = train.smoothness_terms(gp, cfg, bandset, u)
+    assert float(terms["theta_1"]) >= 0.0 and float(terms["theta_2"]) > 0.0
+    grad = jax.grad(lambda g: sum(train.smoothness_terms(g, cfg, bandset, u).values()))(gp)
+    assert all(bool(jnp.all(jnp.isfinite(x))) for x in jax.tree_util.tree_leaves(grad))
+
+
+def test_the_theta_terms_are_zero_when_their_weights_are():
+    cfg, bandset, gp = _setup()
+    u = jnp.tile(jnp.asarray([0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0]), (4, 1))
+    terms = train.smoothness_terms(gp, cfg, bandset, u)
+    assert float(terms["theta_1"]) == 0.0 and float(terms["theta_2"]) == 0.0

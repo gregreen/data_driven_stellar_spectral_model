@@ -364,14 +364,22 @@ class ModelConfig:
     #: At the weights below, a converged fit at that roughness pays ~0.014 +
     #: ~3, i.e. a few per cent of the likelihood: enough to break ties in the
     #: directions the 40 bands leave free, not enough to reshape the fit.
-    smooth_lambda_1: float = 1.0e-3
+    #: Raised from 1e-3 to 1e-1.  Frozen-stage sweep (10 000 steps each, from
+    #: scratch; ``scripts/ir_penalty_sweep.py``): the curvature term scales as k^4
+    #: and the slope term as k^2, so a slope penalty is far more selective between
+    #: broad infrared undulations and real absorption lines.  At 1e-1 the IR
+    #: undulations of the network fall by 45 % (peak-to-peak 2.38 -> 1.32 in ln F)
+    #: while the Balmer-region curvature changes by 3 % and the photometry, XP,
+    #: log g response and validation loss are unchanged.  1e-2 does ~6 %.  Combined
+    #: with a 10x curvature weight (1e-3) the model no longer learns the log g
+    #: dependence (giants ~300x too faint): keep ``smooth_lambda_2`` at 1e-4.
+    smooth_lambda_1: float = 1.0e-1
     #: Apply the smoothness penalties (in wavelength and in stellar type) to the
     #: network's departure from the blackbody only, not to baseline + network.
-    #: The blackbody is the physical prior shape and should cost nothing; it was
-    #: included originally (on the trained v9 model its share is 25 % of the slope
-    #: term and 0.05 % of the curvature term).  Off by default so earlier runs stay
-    #: comparable.
-    smooth_nn_only: bool = False
+    #: The blackbody is the physical prior shape and should cost nothing.  It made
+    #: no measurable difference to the fit (sweep run A1 vs the reference), so this
+    #: is a matter of principle.
+    smooth_nn_only: bool = True
     #: Raised from 1e-5 to 1e-4.  Measured on the frozen stage (4000 steps):
     #: x1 leaves ringing in the 1.2-5.4 um gaps between bands (curvature rms 335,
     #: peak-to-peak 2.9 in ln F); x10 cuts the optical roughness by 2.3x and the IR
