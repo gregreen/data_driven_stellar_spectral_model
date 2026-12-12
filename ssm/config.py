@@ -400,7 +400,6 @@ class ModelConfig:
     #: are averages over stars, so a subsample is unbiased and its noise averages
     #: out over steps; this keeps the cost proportional to the batch size.
     smooth_fraction: float = 0.125
-    l2_ln_r0: float = 1.0e-3
     smooth_ln_r0: float = 1.0e-2
     l2_dln_r: float = 1.0e-2
     sigma_zp: float = 0.02

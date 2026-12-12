@@ -204,7 +204,7 @@ def smoothness_terms(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_bat
 
 
 def regularization_terms(
-    gp: GlobalParams, cfg: ModelConfig, ln_r0_init, bandset: BandSet, u_batch
+    gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_batch
 ) -> Dict[str, jnp.ndarray]:
     """Penalty terms, one number per category.
 
@@ -223,8 +223,7 @@ def regularization_terms(
         "network": cfg.l2_net * l2_penalty(gp.net),
         "smoothness": sum(smooth.values()),
         "extinction": (
-            cfg.l2_ln_r0 * jnp.mean((gp.ln_r0 - ln_r0_init) ** 2)
-            + cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
+            cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
             + cfg.l2_dln_r * jnp.mean(gp.dln_r**2)
             # the learned dust-map scales (index 0 is a placeholder)
             + 0.5
@@ -248,8 +247,8 @@ def regularization_terms(
     }
 
 
-def regularization(gp: GlobalParams, cfg: ModelConfig, ln_r0_init, bandset: BandSet, u_batch):
-    terms = regularization_terms(gp, cfg, ln_r0_init, bandset, u_batch)
+def regularization(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet, u_batch):
+    terms = regularization_terms(gp, cfg, bandset, u_batch)
     return sum(terms[name] for name in PENALTY_GROUPS)
 
 
@@ -434,11 +433,11 @@ def fix_latents(gp: GlobalParams, u_batch, obs_batch):
     return u
 
 
-def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int, gp):
+def make_functions(cfg: ModelConfig, bandset: BandSet, n_steps: int, gp):
     optimizer = make_optimizer(cfg, n_steps, gp)
     fit_latents = stage_spec(cfg)["fit_latents"]
 
-    def global_loss(gp, u_batch, obs_batch, ln_r0_init):
+    def global_loss(gp, u_batch, obs_batch):
         if not fit_latents:
             u_batch = fix_latents(gp, u_batch, obs_batch)
         parts = jax.vmap(star_deviance_parts, in_axes=(None, 0, 0, None, None))(
@@ -448,7 +447,7 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
         # 0.5 * deviance, so that the Gaussian limit is exactly the old
         # 0.5 * chi^2 and the regularization keeps its relative weight.
         nll = 0.5 * jnp.mean(deviance)
-        terms = regularization_terms(gp, cfg, ln_r0_init, bandset, u_batch)
+        terms = regularization_terms(gp, cfg, bandset, u_batch)
         total = nll + sum(terms[name] for name in PENALTY_GROUPS)
         # ``aux`` carries the breakdown out of the same forward pass: splitting
         # the loss into the pieces would otherwise cost another evaluation.
@@ -459,14 +458,14 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
         }
 
     @jax.jit
-    def step(gp, opt_state, u_batch, obs_batch, ln_r0_init):
+    def step(gp, opt_state, u_batch, obs_batch):
         if fit_latents:
             u_batch = solve_batch(gp, u_batch, obs_batch, cfg, bandset)
         else:
             u_batch = jax.lax.stop_gradient(fix_latents(gp, u_batch, obs_batch))
         (loss, metrics), grads = jax.value_and_grad(
             global_loss, argnums=0, has_aux=True
-        )(gp, u_batch, obs_batch, ln_r0_init)
+        )(gp, u_batch, obs_batch)
         updates, opt_state = optimizer.update(grads, opt_state, gp)
         proposed = optax.apply_updates(gp, updates)
         # A single non-finite gradient is enough to turn every parameter into a
@@ -491,9 +490,9 @@ def make_functions(cfg: ModelConfig, bandset: BandSet, ln_r0_init, n_steps: int,
         return solve_batch(gp, u_batch, obs_batch, cfg, bandset)
 
     @jax.jit
-    def evaluate(gp, u_batch, obs_batch, ln_r0_init):
+    def evaluate(gp, u_batch, obs_batch):
         """``(loss, metrics)`` without touching the optimizer state."""
-        return global_loss(gp, u_batch, obs_batch, ln_r0_init)
+        return global_loss(gp, u_batch, obs_batch)
 
     return step, refit, evaluate
 
@@ -717,9 +716,6 @@ def train(
 
     if cfg.init_from:
         gp, latent = _warm_start(Path(cfg.init_from), gp, latent, obs["source_id"], cfg, bandset, grid)
-        ln_r0_init = gp.ln_r0
-    else:
-        ln_r0_init = gp.ln_r0
     u_all = jnp.asarray(latent)
 
     if not cfg.init_from:
@@ -741,7 +737,7 @@ def train(
         100 * cfg.calib_ramp_frac,
     )
 
-    step, refit, evaluate = make_functions(cfg, bandset, ln_r0_init, n_steps, gp)
+    step, refit, evaluate = make_functions(cfg, bandset, n_steps, gp)
     opt_state = make_optimizer(cfg, n_steps, gp).init(gp)
 
     def validate(gp, u_all, vidx):
@@ -752,7 +748,7 @@ def train(
             vobs = batch_obs(sl)
             u_val = refit(gp, u_all[sl], vobs)
             u_all = u_all.at[sl].set(u_val)
-            vloss, vm = evaluate(gp, u_val, vobs, ln_r0_init)
+            vloss, vm = evaluate(gp, u_val, vobs)
             w = len(sl) / len(vidx)
             totals["nll"] += w * float(vm["nll"])
             totals["pen_total"] += w * float(sum(vm[f"pen_{g}"] for g in PENALTY_GROUPS))
@@ -797,7 +793,7 @@ def train(
             idx = perm[b * cfg.batch_size : (b + 1) * cfg.batch_size]
             t0 = time.time()
             gp, opt_state, u_batch, metrics = step(
-                gp, opt_state, u_all[idx], batch_obs(idx), ln_r0_init
+                gp, opt_state, u_all[idx], batch_obs(idx)
             )
             u_all = u_all.at[idx].set(u_batch)
             step_count += 1

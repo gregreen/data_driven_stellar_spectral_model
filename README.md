@@ -619,10 +619,16 @@ warm-started from the last, with a warmup + cosine learning-rate schedule per st
 (`lr_schedule="cosine"`) and a checkpoint (`params.npz`, `latents.npz`,
 `history.json`, written atomically) at every progress step.  The validation split is
 a hash of the star's id, so the same stars are held out in every stage.  The
-spectrum is regularized by a slope penalty (`smooth_lambda_1` = 1e-1) and a curvature penalty
+spectrum is regularized by a slope penalty (`smooth_lambda_1` = 1) and a curvature penalty
 (`smooth_lambda_2` = 1e-4) on the network's departure from the blackbody
-(`smooth_nn_only`); see the notes in `ModelConfig` for the sweeps behind them
-(`scripts/ir_penalty_sweep.py`).
+(`smooth_nn_only`), and by penalties on the stellar-type gradient (`smooth_theta_1` =
+`smooth_theta_2` = 1); see the notes in `ModelConfig` for the sweeps behind them
+(`scripts/ir_penalty_sweep.py`).  The extinction curve has no tie to CCM89 (that only
+supplies the starting point): `ln R0` has a second-difference penalty and `dln R` an L2 penalty.
+
+`scripts/extinction_curve_diagnostics.py <run>` says what constrains the learned
+extinction curve: the information each observable puts on it, band by band, and which stars
+and bands support its sharp features (`ssm/extinction_diagnostics.py`).
 
 ### Progress figures
 
