@@ -1,10 +1,12 @@
-"""A handful of fixed bright stars, with the model's spectrum over their data.
+"""Fixed stars drawn from four kinds of star, with the model's spectrum over their data.
 
 This is the training-time sibling of ``progress_figure``: where that one asks
 whether the *global* model looks like a star, this one asks whether it fits
-*particular* stars.  The same stars are drawn every time, so successive figures
-(``stars_000100.png``, ``stars_000200.png``, ...) can be flipped through as a
-movie of the fit improving.
+*particular* stars.  The standard figure is 4 x 4: each column is a selection --
+cool stars, solar-type stars, hot stars, and heavily reddened stars -- and each
+column shows four stars drawn pseudorandomly with a fixed seed.  The same stars
+are drawn every time, so successive figures (``stars_000100.png``,
+``stars_000200.png``, ...) can be flipped through as a movie of the fit improving.
 
 Each panel is :func:`ssm.starplot.plot_star`, which already knows how to draw the
 observations: the Gaia BP and RP spectra (inverted on a coarse grid with the
@@ -21,8 +23,9 @@ panels are built; a figure then costs only a model evaluation.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -34,6 +37,37 @@ G_RANGE = (9.0, 13.0)
 #: A star is only interesting if several surveys saw it.
 MIN_BANDS = 10
 N_STARS = 6
+
+#: The standard figure: columns x rows.
+N_ROWS = 4
+#: Gaia G limit of the four-column selection.  Stars hotter than 15 000 K are
+#: rare in the training set (130 with XP, >= 10 bands and G < 14.5, only 2 with
+#: G < 13), so a common limit is as bright as all four columns can afford.
+COLUMN_G_MAX = 14.5
+
+#: The regularisation of the *plotted* XP inversions is this multiple of the
+#: default (``starplot.XP_EPS_DEFAULT`` / ``XP_SLOPE_DEFAULT``).  RP is raised
+#: 100x to suppress its oscillations (x10 leaves visible ringing, x1000 starts to
+#: lose real structure); BP keeps the default.  Plotting only: the likelihood uses
+#: the coefficients, never these curves.
+PLOT_REGULARIZATION = {"bp": 1.0, "rp": 100.0}
+
+
+@dataclass(frozen=True)
+class Column:
+    """One column of the standard figure: a label and a selection rule."""
+
+    label: str
+    #: ``mask(teff_K, e_nepers) -> bool array``; ``e_nepers`` is NaN without a prior.
+    mask: Callable
+
+
+STANDARD_COLUMNS = (
+    Column("T < 4000 K", lambda t, e: t < 4000.0),
+    Column("5000 K < T < 8000 K", lambda t, e: (t > 5000.0) & (t < 8000.0)),
+    Column("T > 15000 K", lambda t, e: t > 15000.0),
+    Column("E (prior) > 0.5", lambda t, e: e > 0.5),
+)
 
 
 def gaia_g_magnitude(obs: dict, band_names) -> np.ndarray:
@@ -103,6 +137,61 @@ def select_stars(
     return chosen[np.argsort(g[chosen], kind="stable")]
 
 
+def prior_extinction(obs: dict, s_init=None) -> np.ndarray:
+    """``E`` (nepers) implied by the dust-map prior; NaN where there is none.
+
+    The map value is in the map's own units, so it is multiplied by the scale the
+    prior was built with (``dust_s_init``, nepers per native unit).
+    """
+    n = len(obs["source_id"])
+    if "E_tier" not in obs:
+        return np.full(n, np.nan)
+    if s_init is None:
+        s_init = obs.get("dust_s_init", (1.0, 2.5255, 2.5255, 2.5255))
+    scale = np.asarray(s_init, dtype=float)
+    tier = np.asarray(obs["E_tier"])
+    e = np.asarray(obs["E_hat"], dtype=float) * scale[np.clip(tier, 0, len(scale) - 1)]
+    return np.where(tier > 0, e, np.nan)
+
+
+def select_columns(
+    obs: dict,
+    columns: Sequence[Column] = STANDARD_COLUMNS,
+    *,
+    n_rows: int = N_ROWS,
+    seed: int = 0,
+    g_max: float = COLUMN_G_MAX,
+    min_bands: int = MIN_BANDS,
+    s_init=None,
+) -> List[np.ndarray]:
+    """``n_rows`` pseudorandom stars per column; deterministic for a table and seed.
+
+    Every column requires both XP spectra, ``min_bands`` measured bands and a
+    Gaia G between 9 and ``g_max``; the column's own rule then selects among those
+    (on the catalog ``Teff`` and the dust-prior ``E``).  Each column is drawn
+    with its own generator, so changing one column's rule leaves the others alone.
+    Stars are sorted by G within a column.  A column with too few candidates
+    returns fewer than ``n_rows``.
+    """
+    names = list(obs["band_names"])
+    g = gaia_g_magnitude(obs, names)
+    teff = 5000.0 * np.exp(np.asarray(obs["prior_mean"], dtype=float)[:, 0] / 5.0)
+    e = prior_extinction(obs, s_init)
+    base = np.isfinite(g) & (g >= G_RANGE[0]) & (g <= g_max)
+    base &= np.asarray(obs["mask"]).sum(axis=1) >= min_bands
+    for kind in ("bp", "rp"):
+        if f"has_xp_{kind}" in obs:
+            base &= np.asarray(obs[f"has_xp_{kind}"], dtype=bool)
+
+    out = []
+    for i, column in enumerate(columns):
+        candidates = np.flatnonzero(base & column.mask(teff, e))
+        k = min(n_rows, len(candidates))
+        chosen = np.random.default_rng([seed, i]).choice(candidates, k, replace=False)
+        out.append(chosen[np.argsort(g[chosen], kind="stable")])
+    return out
+
+
 def select_with_bands(
     obs: dict,
     groups,
@@ -168,14 +257,31 @@ class StarPanels:
 
     def __init__(
         self, obs: dict, bandset, cfg, indices, *, solve_xp: bool = True,
-        survey_styles=None,
+        survey_styles=None, positions=None, shape=None, column_labels=None,
     ):
-        from .starplot import load_operator, reconstruct, star_data
+        from .starplot import (
+            XP_EPS_DEFAULT,
+            XP_SLOPE_DEFAULT,
+            load_operator,
+            reconstruct,
+            star_data,
+        )
 
         self.bandset = bandset
         self.cfg = cfg
         self.survey_styles = survey_styles
         self.indices = np.asarray(indices, dtype=np.int64)
+        # ``positions[k] = (row, col)`` of star ``k``; by default row-major, three
+        # columns wide.  ``column_labels`` are drawn above the columns.
+        n = len(self.indices)
+        if positions is None:
+            positions = [(k // 3, k % 3) for k in range(n)]
+            shape = shape or (int(np.ceil(n / 3)), 3)
+        self.positions = list(positions)
+        self.shape = shape or (
+            1 + max(r for r, _ in self.positions), 1 + max(c for _, c in self.positions)
+        )
+        self.column_labels = column_labels
         self.source_id = np.asarray(obs["source_id"])[self.indices]
         self.g = gaia_g_magnitude(obs, obs["band_names"])[self.indices]
         self.data: List[Dict[str, np.ndarray]] = [
@@ -189,12 +295,35 @@ class StarPanels:
                 if not bool(data.get(f"has_xp_{kind}", False)):
                     continue
                 try:
+                    # Smoother than the default for RP (``PLOT_REGULARIZATION``).
+                    mult = PLOT_REGULARIZATION.get(kind, 1.0)
                     self.reconstructions[k][kind] = reconstruct(
                         data[f"c_{kind}"], data[f"chol_{kind}"],
                         load_operator(kind), label=kind,
+                        eps=XP_EPS_DEFAULT.get(kind, 1.0) * mult,
+                        slope=XP_SLOPE_DEFAULT.get(kind, 1.0e-2) * mult,
                     )
                 except Exception as exc:  # noqa: BLE001 - panels are optional
                     log.warning("star panel %d: no %s inversion (%s)", k, kind, exc)
+
+    @classmethod
+    def standard(
+        cls, obs: dict, bandset, cfg, *, seed: int = 0, min_bands: int = MIN_BANDS, **kwargs
+    ) -> "StarPanels":
+        """The standard 4 x 4 figure: four selections, four stars each (``STANDARD_COLUMNS``)."""
+        chosen = select_columns(
+            obs, seed=seed, min_bands=min_bands, s_init=getattr(cfg, "dust_s_init", None)
+        )
+        indices, positions, labels = [], [], []
+        for col, (column, stars) in enumerate(zip(STANDARD_COLUMNS, chosen)):
+            labels.append(f"{column.label}  (n = {len(stars)})" if len(stars) < N_ROWS else column.label)
+            for row, star in enumerate(stars):
+                indices.append(int(star))
+                positions.append((row, col))
+        return cls(
+            obs, bandset, cfg, indices, positions=positions,
+            shape=(N_ROWS, len(STANDARD_COLUMNS)), column_labels=labels, **kwargs,
+        )
 
     def draw(self, gp, u_all, path: Path, *, title: str = "") -> Optional[Path]:
         """Draw and save the six-panel figure.  Never raises."""
@@ -227,14 +356,17 @@ class StarPanels:
 
         flux, latent = self._model_fluxes(gp, u_all)
         lam_um = np.asarray(self.bandset.lam, dtype=float) / 1.0e4
-        n = len(self.data)
-        n_cols = 3
-        n_rows = int(np.ceil(n / n_cols))
-        fig, axes = plt.subplots(n_rows, n_cols, figsize=(18, 4.8 * n_rows))
-        axes = np.atleast_1d(axes).ravel()
+        n_rows, n_cols = self.shape
+        fig, grid = plt.subplots(
+            n_rows, n_cols, figsize=(5.6 * n_cols, 4.3 * n_rows), squeeze=False
+        )
+        for ax in grid.ravel():
+            ax.axis("off")
 
         for k, (data, f, u) in enumerate(zip(self.data, flux, latent)):
-            ax = axes[k]
+            row, col = self.positions[k]
+            ax = grid[row, col]
+            ax.axis("on")
 
             # An instrument whose inversion failed (or was not asked for) is left
             # out; ``plot_star`` would otherwise try to solve it again, every time.
@@ -264,16 +396,19 @@ class StarPanels:
                 transform=ax.transAxes, va="top", ha="left", fontsize=6.5,
                 bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.85),
             )
-            if k == 0:
+            if k == 0 or self.survey_styles:
                 ax.legend(fontsize=6, loc="lower left")
-            elif self.survey_styles:
-                ax.legend(fontsize=6, loc="lower left")
-        for ax in axes[n:]:
-            ax.axis("off")
 
+        fig.tight_layout(rect=(0, 0, 1, 0.97 if self.column_labels is None else 0.955))
+        if self.column_labels is not None:
+            for col, label in enumerate(self.column_labels):
+                box = grid[0, col].get_position()
+                fig.text(
+                    0.5 * (box.x0 + box.x1), box.y1 + 0.022, label,
+                    ha="center", va="bottom", fontsize=12, fontweight="bold",
+                )
         if title:
-            fig.suptitle(title, fontsize=10)
-        fig.tight_layout()
+            fig.suptitle(title, fontsize=10, y=0.995)
         path.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(path, dpi=110)
         plt.close(fig)

@@ -629,15 +629,19 @@ Every `progress_every` steps (and at the end) the run directory gets two figures
   second half of the run, the mean deviance of each observable, the model spectra
   against $T_\mathrm{eff}$ and against [Fe/H], and the extinction curve
   $R(\lambda|\xi)$ for nine values of $\xi$ next to CCM89;
-* `stars_{step:06d}.png` (`stars.png`): six fixed bright stars (Gaia G 9-13, both XP
-  spectra, at least ten bands, high-quality cuts; chosen pseudorandomly once, so the
-  same stars every time and in every stage).  Each panel shows the model spectrum in
-  black over the BP and RP spectra (inverted with the curvature + slope
-  regularisation of `plots/xp_check/bright_*_smooth_m0.png`, with their 1-sigma
-  envelopes) and every photometric band (a dot, the FWHM, the uncertainty).  The XP
-  inversions are solved once, at the start, in double precision *inside* a scoped
-  `jax.enable_x64` block -- never as a global switch, which would turn the whole run
-  into float64.
+* `stars_{step:06d}.png` (`stars.png`): a 4 x 4 grid of fixed stars, four per column, each
+  column a selection on the catalog values: `T < 4000 K`, `5000 K < T < 8000 K`,
+  `T > 15000 K`, and `E (prior) > 0.5` (nepers: the dust-map value times the scale the
+  prior was built with).  Every star has both XP spectra, at least ten bands and
+  G < 14.5 (stars above 15 000 K are too rare for a brighter common limit), and is drawn
+  pseudorandomly with a fixed seed -- one generator per column -- so the same stars appear
+  every time.  Each panel shows the model spectrum in black over the BP and RP spectra
+  (inverted with the curvature + slope regularisation of
+  `plots/xp_check/bright_*_smooth_m0.png`, with 1-sigma envelopes; RP at 100x the
+  default weights, to suppress its oscillations) and every photometric band (a dot, the FWHM,
+  the uncertainty).  The XP inversions are solved once, at the start, in double precision
+  *inside* a scoped `jax.enable_x64` block -- never as a global switch, which would turn
+  the whole run into float64.
 
 *Diagnostic:* on a small or under-trained model, $E$ absorbs any spectral-shape
 error the network has not yet learned (a blackbody is bluer than a real star, so

@@ -43,7 +43,7 @@ from .filters import BandSet, load_band_set
 from .latent import solve_batch, star_deviance_parts
 from .model import GlobalParams, init_global, initial_latent, intrinsic_ln_f
 from .network import l2_penalty
-from .star_panels import StarPanels, select_stars
+from .star_panels import StarPanels
 from .subset import high_quality
 
 log = logging.getLogger(__name__)
@@ -745,7 +745,7 @@ def train(
     # Six fixed bright stars, drawn at every progress figure.  Their XP inversions
     # are solved here, once; a failure only costs the panels.
     try:
-        panels = StarPanels(obs, bandset, cfg, select_stars(obs, seed=cfg.seed))
+        panels = StarPanels.standard(obs, bandset, cfg)
         log.info("star panels: %s", [int(i) for i in panels.source_id])
     except Exception as exc:  # noqa: BLE001
         log.warning("no star panels: %s", exc)
