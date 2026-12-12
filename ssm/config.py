@@ -323,6 +323,9 @@ class ModelConfig:
     #: ``"full"``: everything free, every star.  See ``ssm.train.STAGES``.
     stage: str = "full"
     #: A run directory whose ``params.npz`` (and latents) this run starts from.
+    #: Continue a killed run from its last checkpoint (same run name): parameters, latents
+    #: and history are read back and the schedules resume at that step.
+    resume: bool = False
     init_from: str = ""
 
     # --- progress reporting -------------------------------------------------

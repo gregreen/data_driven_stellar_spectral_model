@@ -24,6 +24,7 @@ regularization:
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from pathlib import Path
@@ -346,7 +347,7 @@ def param_labels(gp: GlobalParams, free=GROUPS):
     )
 
 
-def calibration_ramp(cfg: ModelConfig, n_steps: int):
+def calibration_ramp(cfg: ModelConfig, n_steps: int, step_offset: int = 0):
     """1-D schedule: 0 while frozen, then linear to 1 over ``calib_ramp_frac``.
 
     Applied to the calibration's **updates**, not to its gradients: Adam's step
@@ -357,12 +358,12 @@ def calibration_ramp(cfg: ModelConfig, n_steps: int):
     span = max(1.0, cfg.calib_ramp_frac * n_steps)
 
     def schedule(count):
-        return jnp.clip((count - release) / span, 0.0, 1.0)
+        return jnp.clip((count + step_offset - release) / span, 0.0, 1.0)
 
     return schedule
 
 
-def lr_multiplier(cfg: ModelConfig, n_steps: int):
+def lr_multiplier(cfg: ModelConfig, n_steps: int, step_offset: int = 0):
     """Step -> factor on the learning rate: ``None`` for a constant rate.
 
     ``"cosine"``: linear warmup from 0 over ``lr_warmup_frac`` of the run, then a
@@ -376,7 +377,7 @@ def lr_multiplier(cfg: ModelConfig, n_steps: int):
     span = max(1.0, n_steps - warm)
 
     def schedule(count):
-        count = jnp.asarray(count, dtype=jnp.float32)
+        count = jnp.asarray(count, dtype=jnp.float32) + step_offset
         t = jnp.clip((count - warm) / span, 0.0, 1.0)
         decay = cfg.lr_final_frac + (1.0 - cfg.lr_final_frac) * 0.5 * (1.0 + jnp.cos(jnp.pi * t))
         return jnp.where(count < warm, count / warm, decay)
@@ -384,9 +385,9 @@ def lr_multiplier(cfg: ModelConfig, n_steps: int):
     return schedule
 
 
-def make_optimizer(cfg: ModelConfig, n_steps: int, gp: GlobalParams):
+def make_optimizer(cfg: ModelConfig, n_steps: int, gp: GlobalParams, step_offset: int = 0):
     """AdamW + AMSGrad, with the calibration in its own frozen/ramped group."""
-    mult = lr_multiplier(cfg, n_steps)
+    mult = lr_multiplier(cfg, n_steps, step_offset)
 
     def rate(base):
         """A float for a constant rate, a schedule otherwise."""
@@ -402,7 +403,7 @@ def make_optimizer(cfg: ModelConfig, n_steps: int, gp: GlobalParams):
         "calib": optax.chain(
             optax.scale_by_amsgrad(b1=0.9, b2=cfg.adam_beta_2),
             optax.scale_by_learning_rate(rate(cfg.learning_rate * cfg.calib_lr_mult)),
-            optax.scale_by_schedule(calibration_ramp(cfg, n_steps)),
+            optax.scale_by_schedule(calibration_ramp(cfg, n_steps, step_offset)),
         ),
     }
     transforms["frozen"] = optax.set_to_zero()
@@ -458,8 +459,8 @@ def fix_latents(gp: GlobalParams, u_batch, obs_batch):
     return u
 
 
-def make_functions(cfg: ModelConfig, bandset: BandSet, n_steps: int, gp):
-    optimizer = make_optimizer(cfg, n_steps, gp)
+def make_functions(cfg: ModelConfig, bandset: BandSet, n_steps: int, gp, step_offset: int = 0):
+    optimizer = make_optimizer(cfg, n_steps, gp, step_offset)
     fit_latents = stage_spec(cfg)["fit_latents"]
 
     def global_loss(gp, u_batch, obs_batch):
@@ -739,11 +740,22 @@ def train(
         idx = np.asarray(idx)
         return {key: jnp.asarray(value[idx]) for key, value in host.items()}
 
-    if cfg.init_from:
+    history: List[Dict[str, float]] = []
+    resumed_at = 0
+    if cfg.resume and (run_dir / "history.json").exists() and (run_dir / "params.npz").exists():
+        # Pick up a run that was killed: parameters, latents and history come from its
+        # last checkpoint, the schedules continue from that step.  Not kept in the
+        # checkpoint: the optimizer's moments (rebuilt within ~1000 steps) and the batch order.
+        gp, latent = _warm_start(run_dir, gp, latent, obs["source_id"], cfg, bandset, grid)
+        history = json.load(open(run_dir / "history.json"))
+        resumed_at = len(history)
+        rng = np.random.default_rng(cfg.seed + resumed_at)
+        log.info("resuming %s from step %d", run_name, resumed_at)
+    elif cfg.init_from:
         gp, latent = _warm_start(Path(cfg.init_from), gp, latent, obs["source_id"], cfg, bandset, grid)
     u_all = jnp.asarray(latent)
 
-    if not cfg.init_from:
+    if not cfg.init_from and not resumed_at:
         gp = calibrate_flux_scale(
             gp, u_all, batch_obs(np.arange(min(n_star, 4096))), bandset, cfg
         )
@@ -762,8 +774,8 @@ def train(
         100 * cfg.calib_ramp_frac,
     )
 
-    step, refit, evaluate = make_functions(cfg, bandset, n_steps, gp)
-    opt_state = make_optimizer(cfg, n_steps, gp).init(gp)
+    step, refit, evaluate = make_functions(cfg, bandset, n_steps, gp, resumed_at)
+    opt_state = make_optimizer(cfg, n_steps, gp, resumed_at).init(gp)
 
     def validate(gp, u_all, vidx):
         """Validation metrics over ``vidx``, in chunks so the GPU holds one batch."""
@@ -789,7 +801,6 @@ def train(
         log.warning("no star panels: %s", exc)
         panels = None
 
-    history: List[Dict[str, float]] = []
     log.info(
         "training %d stars (%d validation) on %d bands for %d epochs",
         len(train_idx),
@@ -809,12 +820,14 @@ def train(
         unit="step",
         dynamic_ncols=True,
     )
-    step_count = 0
+    step_count = resumed_at
     n_rejected = 0
     consecutive = 0
-    for epoch in range(cfg.n_epochs):
+    for epoch in range(resumed_at // n_batch, cfg.n_epochs):
         perm = rng.permutation(train_idx)
         for b in range(n_batch):
+            if epoch * n_batch + b < resumed_at:
+                continue
             idx = perm[b * cfg.batch_size : (b + 1) * cfg.batch_size]
             t0 = time.time()
             gp, opt_state, u_batch, metrics = step(

@@ -39,6 +39,8 @@ def main() -> None:
                         help="slope penalty on ln R0 and dln R (default: the config's)")
     parser.add_argument("--smooth-r-lambda-2", type=float, default=None,
                         help="curvature penalty on ln R0 and dln R (default: the config's)")
+    parser.add_argument("--resume", action="store_true",
+                        help="continue a killed stage from its last checkpoint (same run names)")
     parser.add_argument("--only", choices=[name for name, _ in STAGES], nargs="+",
                         default=[name for name, _ in STAGES])
     args = parser.parse_args()
@@ -62,6 +64,7 @@ def main() -> None:
         cfg = ModelConfig(
             **overrides,
             stage=stage,
+            resume=args.resume,
             n_epochs=epochs,
             batch_size=args.batch_size,
             lr_schedule="cosine",

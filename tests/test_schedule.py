@@ -94,3 +94,13 @@ def test_validation_split_depends_on_the_star_only():
     assert np.array_equal(train.validation_mask(ids[::-1], 0.125), held[::-1])
     # and a different seed gives a different split
     assert not np.array_equal(train.validation_mask(ids, 0.125, seed=1), held)
+
+
+def test_a_resumed_schedule_continues_where_it_stopped():
+    cfg = ModelConfig(**TINY_CONFIG, lr_schedule="cosine", lr_warmup_frac=0.1)
+    whole, resumed = train.lr_multiplier(cfg, 1000), train.lr_multiplier(cfg, 1000, step_offset=300)
+    for count in (0, 50, 400):
+        assert float(resumed(count)) == pytest.approx(float(whole(count + 300)))
+    ramp, resumed_ramp = train.calibration_ramp(cfg, 1000), train.calibration_ramp(cfg, 1000, step_offset=300)
+    for count in (0, 50, 400):
+        assert float(resumed_ramp(count)) == pytest.approx(float(ramp(count + 300)))
