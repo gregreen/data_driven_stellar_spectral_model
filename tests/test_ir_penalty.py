@@ -101,7 +101,7 @@ def test_the_theta_smoothness_terms_run_and_are_differentiable():
 
 
 def test_the_theta_terms_are_zero_when_their_weights_are():
-    cfg, bandset, gp = _setup()
+    cfg, bandset, gp = _setup(smooth_theta_1=0.0, smooth_theta_2=0.0)
     u = jnp.tile(jnp.asarray([0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0]), (4, 1))
     terms = train.smoothness_terms(gp, cfg, bandset, u)
     assert float(terms["theta_1"]) == 0.0 and float(terms["theta_2"]) == 0.0

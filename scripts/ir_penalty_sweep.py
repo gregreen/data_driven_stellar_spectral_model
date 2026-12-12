@@ -1,4 +1,4 @@
-"""Penalty sweeps on the frozen stage: wavelength (``--suite slope``) and stellar type (``--suite theta``).
+"""Penalty sweeps on the frozen stage: wavelength (``--suite slope``, ``--suite lambda1``) and stellar type (``--suite theta``).
 
 ``--suite slope``: does a slope penalty on the network part remove broad IR undulations
 better than curvature?  ``--suite theta``: what do the stellar-type-gradient penalties
@@ -60,6 +60,18 @@ SUITES = {
             "P2c": dict(smooth_theta_2=1.0),
         },
         reference={"A3": "ir_sweep_A3"},
+    ),
+    # Slope-penalty weight above the A3 value, on top of the new default theta penalties
+    # (theta_1 = theta_2 = 1); B0 is the baseline with lambda_1 = 0.1.
+    "lambda1": dict(
+        prefix="lambda1_sweep",
+        variants={
+            "B0": dict(smooth_lambda_1=1.0e-1),
+            "B1": dict(smooth_lambda_1=3.0e-1),
+            "B2": dict(smooth_lambda_1=1.0),
+            "B3": dict(smooth_lambda_1=3.0),
+        },
+        reference={},
     ),
 }
 BATCHES_PER_EPOCH = 16          # high-quality subset at batch 8192

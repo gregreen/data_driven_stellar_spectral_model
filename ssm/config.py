@@ -390,10 +390,12 @@ class ModelConfig:
     #: ``theta_1`` penalizes the *dispersion* of the stellar-type gradient across
     #: the sample (std, not mean, so there is no reward for flattening the model),
     #: ``theta_2`` the rate at which that gradient changes with stellar type.
-    #: Off by default: they cost an extra eight tangents per spectrum, and the
-    #: two wavelength terms have to be tuned first.
-    smooth_theta_1: float = 0.0
-    smooth_theta_2: float = 0.0
+    #: They keep the model free of sharp changes in stellar-parameter space (as in
+    #: the earlier papers in this series).  Sweep on the frozen stage: up to
+    #: theta_1 = 1 and theta_2 = 0.1 they cost nothing in fit, and they do not
+    #: change the IR ringing either way.  They cost an extra eight tangents per spectrum.
+    smooth_theta_1: float = 1.0
+    smooth_theta_2: float = 1.0
     #: Fraction of each batch on which the smoothness terms are evaluated.  They
     #: are averages over stars, so a subsample is unbiased and its noise averages
     #: out over steps; this keeps the cost proportional to the batch size.
