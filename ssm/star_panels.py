@@ -410,7 +410,7 @@ class StarPanels:
         if title:
             fig.suptitle(title, fontsize=10, y=0.995)
         path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(path, dpi=110)
+        fig.savefig(path, dpi=165)  # 1.5x the earlier 110
         plt.close(fig)
         return path
 
