@@ -299,6 +299,11 @@ def load_projection(
 ) -> Projection:
     """Read ``projection.npz`` (written by :mod:`ssm.xp_projection`) once.
 
+    The stored operator remains on the full model-grid support so it can stay
+    the validated GaiaXPy ensemble mean; the applied instrument window comes
+    from ``ModelConfig.xp_range_{kind}_nm`` and is sliced here by
+    :func:`restrict_to_range`.
+
     The affine constant is zeroed when ``config.xp_use_offset`` is False, the
     default: it belongs to simulated coefficient space and the archive's
     coefficients do not carry it.  Applying it here rather than inside

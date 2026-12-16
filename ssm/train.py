@@ -44,6 +44,7 @@ from .filters import BandSet, load_band_set
 from .latent import solve_batch, star_deviance_parts
 from .model import GlobalParams, init_global, initial_latent, intrinsic_ln_f, network_ln_f
 from .network import l2_penalty
+from .parameter_panels import ParameterPanels
 from .star_panels import StarPanels
 from .subset import high_quality
 
@@ -303,6 +304,15 @@ STAGES = {
         free=("net", "ln_r0", "dust_scale"),
         subset=True,
     ),
+    # Between ``frozen`` and ``latent``: one pass over the high-quality subset
+    # with every global parameter fixed, running many Gauss-Newton steps per
+    # star so the per-star latents (especially xi) settle before dln_r moves.
+    "latent_init": dict(
+        fit_latents=True,
+        free=(),
+        subset=True,
+        latent_only=True,
+    ),
     # Free the per-star parameters (and the curve's xi dependence); the
     # calibration stays at its starting values.
     "latent": dict(
@@ -312,6 +322,13 @@ STAGES = {
     ),
     "full": dict(fit_latents=True, free=GROUPS, subset=False),
 }
+
+
+def latent_only_chunks(indices, batch_size: int):
+    """Split ``indices`` into one-pass batches, including a final short batch."""
+    indices = np.asarray(indices, dtype=np.int64)
+    step = max(1, int(batch_size))
+    return [indices[i : i + step] for i in range(0, len(indices), step)]
 
 
 def stage_spec(cfg: ModelConfig) -> dict:
@@ -699,6 +716,7 @@ def train(
         n_star = max_stars
 
     spec = stage_spec(cfg)
+    latent_only = bool(spec.get("latent_only", False))
     rng = np.random.default_rng(cfg.seed)
     if spec["subset"]:
         pool = np.flatnonzero(high_quality(obs))
@@ -761,21 +779,36 @@ def train(
         )
 
     # The freeze/ramp schedule is defined in steps, so it has to know the budget.
-    n_batch = max(1, len(train_idx) // cfg.batch_size)
-    n_steps = max(1, n_batch * cfg.n_epochs)
-    log.info(
-        "%d steps total (%d batches of %d stars over %d epochs); "
-        "calibration frozen for the first %.0f%% and ramped over the next %.0f%%",
-        n_steps,
-        n_batch,
-        cfg.batch_size,
-        cfg.n_epochs,
-        100 * cfg.calib_release_frac,
-        100 * cfg.calib_ramp_frac,
-    )
+    if latent_only:
+        chunks = latent_only_chunks(train_idx, cfg.batch_size)
+        n_batch = max(1, len(chunks))
+        n_steps = n_batch
+        log.info(
+            "stage %r: one pass over %d stars in %d batches, %d GN steps per star",
+            cfg.stage,
+            len(train_idx),
+            n_batch,
+            cfg.n_gn_steps,
+        )
+    else:
+        n_batch = max(1, len(train_idx) // cfg.batch_size)
+        n_steps = max(1, n_batch * cfg.n_epochs)
+        log.info(
+            "%d steps total (%d batches of %d stars over %d epochs); "
+            "calibration frozen for the first %.0f%% and ramped over the next %.0f%%",
+            n_steps,
+            n_batch,
+            cfg.batch_size,
+            cfg.n_epochs,
+            100 * cfg.calib_release_frac,
+            100 * cfg.calib_ramp_frac,
+        )
 
     step, refit, evaluate = make_functions(cfg, bandset, n_steps, gp, resumed_at)
-    opt_state = make_optimizer(cfg, n_steps, gp, resumed_at).init(gp)
+    opt_state = (
+        None if latent_only
+        else make_optimizer(cfg, n_steps, gp, resumed_at).init(gp)
+    )
 
     def validate(gp, u_all, vidx):
         """Validation metrics over ``vidx``, in chunks so the GPU holds one batch."""
@@ -800,14 +833,27 @@ def train(
     except Exception as exc:  # noqa: BLE001
         log.warning("no star panels: %s", exc)
         panels = None
+    try:
+        parameter_panels = ParameterPanels.for_stage(obs, cfg, pool)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("no parameter panels: %s", exc)
+        parameter_panels = None
 
-    log.info(
-        "training %d stars (%d validation) on %d bands for %d epochs",
-        len(train_idx),
-        len(val_idx),
-        bandset.n_band,
-        cfg.n_epochs,
-    )
+    if latent_only:
+        log.info(
+            "training %d stars (%d validation) on %d bands for one latent-only pass",
+            len(train_idx),
+            len(val_idx),
+            bandset.n_band,
+        )
+    else:
+        log.info(
+            "training %d stars (%d validation) on %d bands for %d epochs",
+            len(train_idx),
+            len(val_idx),
+            bandset.n_band,
+            cfg.n_epochs,
+        )
 
     val_every = max(1, cfg.val_every)
     progress_every = max(1, cfg.progress_every)
@@ -823,79 +869,107 @@ def train(
     step_count = resumed_at
     n_rejected = 0
     consecutive = 0
-    for epoch in range(resumed_at // n_batch, cfg.n_epochs):
-        perm = rng.permutation(train_idx)
-        for b in range(n_batch):
-            if epoch * n_batch + b < resumed_at:
-                continue
-            idx = perm[b * cfg.batch_size : (b + 1) * cfg.batch_size]
-            t0 = time.time()
-            gp, opt_state, u_batch, metrics = step(
-                gp, opt_state, u_all[idx], batch_obs(idx)
+
+    def record_and_draw(step_count, epoch, metrics, val, t0):
+        row = progress.record(
+            step_count,
+            epoch,
+            {k: float(v) for k, v in metrics.items()},
+            PENALTY_GROUPS,
+            val=val,
+            seconds=time.time() - t0,
+        )
+        history.append(row)
+        bar.update(1)
+        bar.set_postfix(
+            loss=f"{row['loss']:.4f}",
+            nll=f"{row['nll']:.4f}",
+            pen=f"{row['pen_total']:.3e}",
+            val="--" if val is None else f"{row['val_loss']:.4f}",
+            refresh=False,
+        )
+        if step_count % progress_every == 0:
+            save_checkpoint(run_dir, cfg, gp, u_all, obs, val_idx, grid, history)
+            progress.progress_figure(
+                history,
+                gp,
+                cfg,
+                bandset,
+                run_dir / f"progress_{step_count:06d}.png",
+                penalty_groups=PENALTY_GROUPS,
+                title=f"{run_name} - step {step_count}/{n_steps}",
             )
+            if panels is not None:
+                panels.draw(
+                    gp, u_all, run_dir / f"stars_{step_count:06d}.png",
+                    title=f"{run_name} - step {step_count}/{n_steps}",
+                )
+            if parameter_panels is not None:
+                parameter_panels.draw(
+                    gp, u_all, run_dir / f"parameters_{step_count:06d}.png",
+                    title=f"{run_name} - step {step_count}/{n_steps}",
+                )
+        return row
+
+    if latent_only:
+        for b, idx in enumerate(chunks):
+            if b < resumed_at:
+                continue
+            t0 = time.time()
+            obs_batch = batch_obs(idx)
+            u_batch = refit(gp, u_all[idx], obs_batch)
             u_all = u_all.at[idx].set(u_batch)
+            loss, metrics = evaluate(gp, u_batch, obs_batch)
+            metrics = {**metrics, "loss": loss, "sane": True}
             step_count += 1
 
-            if bool(metrics["sane"]):
-                consecutive = 0
-            else:
-                n_rejected += 1
-                consecutive += 1
-                log.warning(
-                    "step %d: non-finite update refused (%d so far)",
-                    step_count,
-                    n_rejected,
-                )
-                if consecutive >= cfg.max_consecutive_rejections:
-                    raise RuntimeError(
-                        f"{consecutive} consecutive optimizer steps were refused "
-                        "for a non-finite gradient; the run is not training"
-                    )
-
-            # Validation starts from the per-star values the previous call left
-            # behind, so one Gauss-Newton sweep per call is enough to keep them
-            # profiled.  A cold start would report the metric of a solution the
-            # fit never claimed, which reads as a permanent validation gap.
             val = None
-            if vidx is not None and step_count % val_every == 0:
+            is_last = b == len(chunks) - 1
+            if vidx is not None and (step_count % val_every == 0 or is_last):
                 val = validate(gp, u_all, vidx)
                 u_all = val.pop("u_all")
 
-            row = progress.record(
-                step_count,
-                epoch,
-                {k: float(v) for k, v in metrics.items()},
-                PENALTY_GROUPS,
-                val=val,
-                seconds=time.time() - t0,
-            )
-            history.append(row)
-
-            bar.update(1)
-            bar.set_postfix(
-                loss=f"{row['loss']:.4f}",
-                nll=f"{row['nll']:.4f}",
-                pen=f"{row['pen_total']:.3e}",
-                val="--" if val is None else f"{row['val_loss']:.4f}",
-                refresh=False,
-            )
-
-            if step_count % progress_every == 0:
-                save_checkpoint(run_dir, cfg, gp, u_all, obs, val_idx, grid, history)
-                progress.progress_figure(
-                    history,
-                    gp,
-                    cfg,
-                    bandset,
-                    run_dir / f"progress_{step_count:06d}.png",
-                    penalty_groups=PENALTY_GROUPS,
-                    title=f"{run_name} - step {step_count}/{n_steps}",
+            record_and_draw(step_count, 0, metrics, val, t0)
+    else:
+        for epoch in range(resumed_at // n_batch, cfg.n_epochs):
+            perm = rng.permutation(train_idx)
+            for b in range(n_batch):
+                if epoch * n_batch + b < resumed_at:
+                    continue
+                idx = perm[b * cfg.batch_size : (b + 1) * cfg.batch_size]
+                t0 = time.time()
+                gp, opt_state, u_batch, metrics = step(
+                    gp, opt_state, u_all[idx], batch_obs(idx)
                 )
-                if panels is not None:
-                    panels.draw(
-                        gp, u_all, run_dir / f"stars_{step_count:06d}.png",
-                        title=f"{run_name} - step {step_count}/{n_steps}",
+                u_all = u_all.at[idx].set(u_batch)
+                step_count += 1
+
+                if bool(metrics["sane"]):
+                    consecutive = 0
+                else:
+                    n_rejected += 1
+                    consecutive += 1
+                    log.warning(
+                        "step %d: non-finite update refused (%d so far)",
+                        step_count,
+                        n_rejected,
                     )
+                    if consecutive >= cfg.max_consecutive_rejections:
+                        raise RuntimeError(
+                            f"{consecutive} consecutive optimizer steps were refused "
+                            "for a non-finite gradient; the run is not training"
+                        )
+
+                # Validation starts from the per-star values the previous call left
+                # behind, so one Gauss-Newton sweep per call is enough to keep them
+                # profiled.  A cold start would report the metric of a solution the
+                # fit never claimed, which reads as a permanent validation gap.
+                val = None
+                if vidx is not None and step_count % val_every == 0:
+                    val = validate(gp, u_all, vidx)
+                    u_all = val.pop("u_all")
+
+                record_and_draw(step_count, epoch, metrics, val, t0)
     bar.close()
 
     if n_rejected:
@@ -915,6 +989,10 @@ def train(
             gp, u_all, run_dir / "stars.png",
             title=f"{run_name} - final ({step_count} steps)",
         )
-
+    if parameter_panels is not None:
+        parameter_panels.draw(
+            gp, u_all, run_dir / "parameters.png",
+            title=f"{run_name} - final ({step_count} steps)",
+        )
     log.info("wrote %s", run_dir)
     return run_dir

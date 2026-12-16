@@ -1,13 +1,20 @@
-"""The three training stages, back to back: frozen -> latent -> full.
+"""The four training stages, back to back: frozen -> latent_init -> latent -> full.
 
-    stage 1  ``frozen``  high-quality stars, per-star values and calibration fixed
-    stage 1.5 ``latent`` the same stars, per-star Gauss-Newton on, calibration fixed
-    stage 2  ``full``    every star, everything free (calibration on its ramp)
+    stage 1   ``frozen``      high-quality stars, per-star values and calibration fixed
+    stage 1b  ``latent_init`` high-quality stars, per-star Gauss-Newton only, globals frozen
+    stage 1.5 ``latent``      the same stars, per-star Gauss-Newton on, calibration fixed
+    stage 2   ``full``        every star, everything free (calibration on its ramp)
+
+``latent_init`` is one pass over the high-quality subset with multiple GN steps
+per star (default 8) and no global updates; stars are independent when the
+globals are frozen, so a second epoch would only reread the same data.  It
+warm-starts from ``frozen`` and settles the per-star latents, especially xi,
+before ``latent`` frees ``dln_r`` and the other globals.
 
 Each stage warm-starts from the previous one (``init_from``) and writes its own run
-directory ``<prefix>_s1`` / ``_s15`` / ``_s2``, so a failure part-way leaves the
-earlier stages intact -- and every stage checkpoints at each progress step.  The
-stages share every hyperparameter except the ones that define them.
+directory ``<prefix>_s1`` / ``_s1b`` / ``_s15`` / ``_s2``, so a failure part-way
+leaves the earlier stages intact -- and every stage checkpoints at each progress
+step.  The stages share every hyperparameter except the ones that define them.
 
     python scripts/train_pipeline.py --prefix xp318k_v9 \\
         --observations data/observations_xp318k.h5 --epochs 2500 1500 800
@@ -23,7 +30,7 @@ from pathlib import Path
 from ssm.config import MODELS_DIR, ModelConfig
 from ssm.train import train
 
-STAGES = (("frozen", "s1"), ("latent", "s15"), ("full", "s2"))
+STAGES = (("frozen", "s1"), ("latent_init", "s1b"), ("latent", "s15"), ("full", "s2"))
 
 
 def main() -> None:
@@ -31,7 +38,10 @@ def main() -> None:
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--observations", required=True)
     parser.add_argument("--epochs", type=int, nargs=3, required=True,
-                        metavar=("FROZEN", "LATENT", "FULL"))
+                        metavar=("FROZEN", "LATENT", "FULL"),
+                        help="epochs for frozen/latent/full; _s1b is always one pass")
+    parser.add_argument("--s1b-gn-steps", type=int, default=8,
+                        help="Gauss-Newton steps per star in the one-pass _s1b stage (default: 8)")
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--progress-every", type=int, default=2000)
     parser.add_argument("--val-every", type=int, default=100)
@@ -49,18 +59,27 @@ def main() -> None:
     )
     log = logging.getLogger("pipeline")
 
+    epochs_by_stage = {
+        "frozen": args.epochs[0],
+        "latent_init": 1,
+        "latent": args.epochs[1],
+        "full": args.epochs[2],
+    }
     previous = None
-    for (stage, tag), epochs in zip(STAGES, args.epochs):
+    for stage, tag in STAGES:
         name = f"{args.prefix}_{tag}"
         if stage not in args.only:
             previous = MODELS_DIR / name
             continue
+        epochs = epochs_by_stage[stage]
         overrides = {
             key: value
             for key, value in (("smooth_r_lambda_1", args.smooth_r_lambda_1),
                                ("smooth_r_lambda_2", args.smooth_r_lambda_2))
             if value is not None
         }
+        if stage == "latent_init":
+            overrides["n_gn_steps"] = args.s1b_gn_steps
         cfg = ModelConfig(
             **overrides,
             stage=stage,

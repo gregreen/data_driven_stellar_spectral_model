@@ -19,7 +19,7 @@ def _stored():
 
 
 @pytest.mark.parametrize(
-    "kind,window", [("bp", (300.0, 700.0)), ("rp", (600.0, 1160.0))]
+    "kind,window", [("bp", (330.0, 680.0)), ("rp", (640.0, 1050.0))]
 )
 def test_the_columns_lie_inside_the_window(kind, window):
     p = gaia_xp.load_projection(kind, config=ModelConfig())
@@ -39,21 +39,46 @@ def test_the_two_instruments_have_different_columns():
     assert bp.stop < rp.stop and bp.start < rp.start
 
 
-@pytest.mark.parametrize("kind", ["bp", "rp"])
-def test_trimming_changes_the_prediction_far_less_than_the_precision(kind):
-    """Against the full 300-1200 nm operator, on smooth spectra of every kind of star."""
+def test_the_restricted_matrix_is_the_requested_column_slice():
+    """``load_projection`` trims the stored model-grid operator, not a new matrix."""
     data = _stored()
-    lam = data["lam_model_angstrom"]
+    lam = data["lam_model_angstrom"] / 10.0
     start, stop = (int(v) for v in data["model_slice"])
-    full = data[f"{kind}_matrix"]
-    p = gaia_xp.load_projection(kind, config=ModelConfig())
-    for teff in (3500.0, 5000.0, 7000.0, 12000.0):
+    for kind, window in (("bp", (330.0, 680.0)), ("rp", (640.0, 1050.0))):
+        p = gaia_xp.load_projection(kind, config=ModelConfig())
+        lam_nm = lam[start:stop]
+        inside = np.flatnonzero((lam_nm >= window[0]) & (lam_nm <= window[1]))
+        first, last = int(inside[0]), int(inside[-1]) + 1
+        full = data[f"{kind}_matrix"]
+        assert np.array_equal(p.matrix, full[:, first:last])
+        assert p.start == start + first and p.stop == start + last
+
+
+@pytest.mark.parametrize(
+    "kind,old_window,tolerance",
+    [("bp", (300.0, 700.0), 1.0e-3), ("rp", (600.0, 1160.0), 2.0e-1)],
+)
+def test_trimming_changes_the_prediction_by_a_documented_amount(
+    kind, old_window, tolerance
+):
+    """The recommended window is a deliberate forward-model change, not a no-op.
+
+    BP is nearly unaffected; RP drops the uncalibrated 600-640 nm tail, which
+    shifts a 6000 K blackbody's coefficient vector by ~10% (see
+    notes/xp_projection_window.md).
+    """
+    new = gaia_xp.load_projection(kind, config=ModelConfig())
+    old = gaia_xp.load_projection(
+        kind, config=ModelConfig(**{f"xp_range_{kind}_nm": old_window})
+    )
+    lam = _stored()["lam_model_angstrom"]
+    for teff in (3500.0, 5000.0, 7000.0, 12000.0, 25000.0):
         x = 1.4388e8 / (lam * teff)  # hc / (lambda k T), lambda in Angstrom
         flux = 1.0 / (lam**5 * np.expm1(x))
         flux /= flux.max()
-        a = full @ flux[start:stop]
-        b = p.matrix @ flux[p.start : p.stop]
-        assert np.linalg.norm(a - b) / np.linalg.norm(a) < 2.0e-4
+        a = old.matrix @ flux[old.start : old.stop]
+        b = new.matrix @ flux[new.start : new.stop]
+        assert np.linalg.norm(a - b) / np.linalg.norm(a) < tolerance
 
 
 def test_the_window_is_configurable():

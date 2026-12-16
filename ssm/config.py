@@ -318,9 +318,12 @@ class ModelConfig:
     #: ``"frozen"``: per-star parameters held at their measured values
     #: (theta at the catalog mean, ln r = -ln parallax, E = s * E_map, xi = 0), only
     #: the spectrum network, the extinction curve and the dust scales are
-    #: learned, on the high-quality subset.  ``"latent"``: the same subset with the
-    #: per-star Gauss-Newton solve switched on, calibration still frozen.
-    #: ``"full"``: everything free, every star.  See ``ssm.train.STAGES``.
+    #: learned, on the high-quality subset.  ``"latent_init"``: the same subset,
+    #: one pass over the stars with global parameters frozen and ``n_gn_steps``
+    #: Gauss-Newton steps per star to settle the per-star latents (especially xi)
+    #: before ``dln_r`` moves.  ``"latent"``: the same subset with the per-star
+    #: Gauss-Newton solve switched on, calibration still frozen.  ``"full"``:
+    #: everything free, every star.  See ``ssm.train.STAGES``.
     stage: str = "full"
     #: A run directory whose ``params.npz`` (and latents) this run starts from.
     #: Continue a killed run from its last checkpoint (same run name): parameters, latents
@@ -451,13 +454,14 @@ class ModelConfig:
     #: when working with simulated coefficients, e.g. a closure test.
     xp_use_offset: bool = False
     #: The model-wavelength range (nm) each XP operator is applied to.  The
-    #: operators ``P_BP`` and ``P_RP`` are stored on 300-1200 nm; outside these
-    #: windows their columns are negligible (BP responds below ~700 nm, RP between
-    #: ~600 and ~1160 nm), so the likelihood drops them -- a smaller matrix-vector
-    #: product per star, and the prediction changes by far less than the
-    #: coefficients' own precision (see ``tests/test_xp_range.py``).
-    xp_range_bp_nm: Tuple[float, float] = (300.0, 700.0)
-    xp_range_rp_nm: Tuple[float, float] = (600.0, 1160.0)
+    #: stored matrices cover 300-1200 nm; the likelihood restricts them at load
+    #: time to the instruments' nominal DR4 ranges, 330-680 nm for BP and
+    #: 640-1050 nm for RP (De Angeli et al. 2026, arXiv:2612.18888).  The BP
+    #: trim is tiny; the RP trim removes the 600-640 nm tail and is a deliberate
+    #: forward-model change (see ``notes/xp_projection_window.md`` and
+    #: ``tests/test_xp_range.py``).
+    xp_range_bp_nm: Tuple[float, float] = (330.0, 680.0)
+    xp_range_rp_nm: Tuple[float, float] = (640.0, 1050.0)
     sigma_parallax_zp: float = 0.02
 
     # --- bookkeeping --------------------------------------------------------

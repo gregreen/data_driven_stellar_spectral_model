@@ -57,6 +57,25 @@ def test_frozen_stage_trains_only_the_global_spectrum_model(setup):
         assert set(jax.tree_util.tree_leaves(getattr(labels, name))) == {"frozen"}
 
 
+def test_latent_init_stage_freezes_globals_and_updates_latents(setup):
+    cfg, _, gp = setup
+    spec = train.STAGES["latent_init"]
+    assert spec["fit_latents"] is True
+    assert spec["subset"] is True
+    assert spec.get("latent_only") is True
+    assert spec["free"] == ()
+    labels = train.param_labels(gp, spec["free"])
+    assert set(jax.tree_util.tree_leaves(labels)) == {"frozen"}
+    assert train.stage_spec(ModelConfig(stage="latent_init")) is spec
+
+
+def test_latent_only_chunks_cover_every_star_including_the_tail():
+    indices = np.arange(10)
+    chunks = train.latent_only_chunks(indices, 4)
+    assert [len(chunk) for chunk in chunks] == [4, 4, 2]
+    assert np.array_equal(np.concatenate(chunks), indices)
+
+
 def test_a_frozen_leaf_does_not_move_and_does_not_slow_the_others(setup):
     cfg, _, gp = setup
     cfg = ModelConfig(**TINY_CONFIG, stage="frozen")

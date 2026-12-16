@@ -259,10 +259,13 @@ ssm download-xp --cancel-pending     # abort this account's unfinished jobs
 drains them before starting.
 
 **The window.**  The stored operators cover 300-1200 nm, but each instrument is
-applied only to its own window (`ModelConfig.xp_range_bp_nm = (300, 700)`,
-`xp_range_rp_nm = (600, 1160)`): 149 of 245 columns for BP and 117 for RP.  The
-dropped columns change the predicted coefficients by 1e-5 (BP) and 8e-5 (RP) of
-their size, far below the archive's precision (`tests/test_xp_range.py`).
+applied only to its nominal DR4 range (`ModelConfig.xp_range_bp_nm =
+(330, 680)`, `xp_range_rp_nm = (640, 1050)`, the instrument ranges quoted by
+De Angeli et al. 2026): 128 of 245 columns for BP and 88 for RP.  The BP trim
+changes the predicted coefficients by ~3e-4 of their size, while the RP trim
+removes the uncalibrated 600-640 nm tail and changes a 6000 K blackbody's
+coefficient vector by ~10% -- a deliberate forward-model change, recorded in
+`notes/xp_projection_window.md` (`tests/test_xp_range.py`).
 
 **The observable.**  `observables/gaia_xp.py` implements the linear projection
 `c = P f_lambda` with a whitening by the coefficient covariance, and the
@@ -605,6 +608,7 @@ unless `$SSM_OBSERVATIONS` or `--observations` says otherwise.)
 | stage | per-star parameters | trained | stars |
 |---|---|---|---|
 | `frozen` | fixed: $\theta$ at the catalog mean, $\ln r = -\ln\varpi$, $E = s\hat E_\mathrm{map}$, $\xi = 0$; no Gauss-Newton | network, $\ln R_0$, dust scales $s$ | high-quality subset |
+| `latent_init` | free (Gauss-Newton only), all priors on; one pass with 8 GN steps per star | nothing global (all global parameters frozen) | high-quality subset |
 | `latent` | free (Gauss-Newton), all priors on | the same plus $\Delta\ln R$; calibration frozen | high-quality subset |
 | `full` | free | everything, calibration on its freeze/ramp schedule | all stars |
 
@@ -614,10 +618,12 @@ $\varpi/\sigma_\varpi > 10$ with a clean RUWE, and a dust-map prior.  Each stage
 starts from the previous one with `--init-from models/<run>`.
 
 The whole chain runs with `scripts/train_pipeline.py --prefix <name> --observations
-<file> --epochs <frozen> <latent> <full>`: three runs (`<name>_s1`, `_s15`, `_s2`), each
-warm-started from the last, with a warmup + cosine learning-rate schedule per stage
+<file> --epochs <frozen> <latent> <full>`: four runs (`<name>_s1`, `_s1b`, `_s15`, `_s2`),
+each warm-started from the last, with a warmup + cosine learning-rate schedule per stage
 (`lr_schedule="cosine"`) and a checkpoint (`params.npz`, `latents.npz`,
-`history.json`, written atomically) at every progress step.  The validation split is
+`history.json`, written atomically) at every progress step.  `_s1b` is always one epoch
+with `--s1b-gn-steps` (default 8) Gauss-Newton steps per star and no global updates.
+The validation split is
 a hash of the star's id, so the same stars are held out in every stage.  The
 spectrum is regularized by a slope penalty (`smooth_lambda_1` = 1) and a curvature penalty
 (`smooth_lambda_2` = 1e-4) on the network's departure from the blackbody
@@ -632,7 +638,7 @@ and bands support its sharp features (`ssm/extinction_diagnostics.py`).
 
 ### Progress figures
 
-Every `progress_every` steps (and at the end) the run directory gets two figures:
+Every `progress_every` steps (and at the end) the run directory gets three figures:
 
 * `progress_{step:06d}.png` (`progress.png` at the end): loss and penalties, the
   second half of the run, the mean deviance of each observable, the model spectra
@@ -650,7 +656,14 @@ Every `progress_every` steps (and at the end) the run directory gets two figures
   default weights, to suppress its oscillations) and every photometric band (a dot, the FWHM,
   the uncertainty).  The XP inversions are solved once, at the start, in double precision
   *inside* a scoped `jax.enable_x64` block -- never as a global switch, which would turn
-  the whole run into float64.
+  the whole run into float64;
+* `parameters_{step:06d}.png` (`parameters.png` at the end): a 4 x 4 grid of per-star
+  latent diagnostics for the active stage pool: Kiel diagram with prior-density
+  contours, 1D histograms of the four stellar parameters and of distance, extinction
+  and $\xi$ (with the hard bounds marked), the marginal prior scores
+  $(\theta_i-m_i)/\sigma_i$ against $N(0,1)$, 2D densities $(\xi,E)$ and
+  $(s_{\log g},s_{\rm parallax})$, the dust-prior $E$ score, and the fraction of the
+  pool at each hard latent bound.
 
 *Diagnostic:* on a small or under-trained model, $E$ absorbs any spectral-shape
 error the network has not yet learned (a blackbody is bluer than a real star, so

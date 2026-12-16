@@ -54,7 +54,10 @@ from .config import DATA_DIR, ModelConfig
 
 log = logging.getLogger(__name__)
 
-#: The simulator accepts input wavelengths only in this window (nm).
+#: The simulator accepts input wavelengths only in this window (nm).  This sets
+#: the stored model-grid operator's support (``projection.npz``); it is *not*
+#: the per-instrument window applied by the likelihood, which is
+#: ``ModelConfig.xp_range_{bp,rp}_nm``.
 XP_INPUT_RANGE_NM = (300.0, 1200.0)
 
 #: Coefficients per band, as delivered by the archive and by the simulator.
@@ -65,6 +68,10 @@ XP_N_COEFFICIENTS = {"bp": 51, "rp": 55}
 #: wavelengths, so its columns *are* the wavelengths the plot draws and nothing
 #: is ever resampled: interpolating ``P`` changes the integral, because its
 #: columns are basis-function responses that oscillate on the grid scale.
+#:
+#: These are the nominal DR4 ranges (De Angeli et al. 2026) and match
+#: ``ModelConfig.xp_range_{bp,rp}_nm``; the model-grid likelihood operator is
+#: restricted to the same window at load time by ``observables.gaia_xp``.
 XP_GRID_NM = {"bp": (330.0, 680.0), "rp": (640.0, 1050.0)}
 XP_N_POINTS = 128
 
@@ -88,7 +95,11 @@ def model_wavelengths(config: Optional[ModelConfig] = None) -> np.ndarray:
 
 
 def probe_slice(lam_model: np.ndarray) -> Tuple[int, int]:
-    """``[start, stop)`` of the model grid points inside the XP window."""
+    """``[start, stop)`` of the model grid points inside the simulator window.
+
+    This is the stored operator support (``XP_INPUT_RANGE_NM``), not the
+    per-instrument window applied at likelihood time (``ModelConfig``).
+    """
     lam_nm = np.asarray(lam_model, dtype=float) / 10.0
     lo, hi = XP_INPUT_RANGE_NM
     inside = np.flatnonzero((lam_nm >= lo) & (lam_nm <= hi))
