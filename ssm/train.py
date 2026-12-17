@@ -153,6 +153,18 @@ def curve_roughness(curve, lam):
     return p1, p2
 
 
+def curve_p0(curve, lam):
+    """``P0[f] = (1/L) int f^2 dln(lambda)`` on the curve grid.
+
+    Uses trapezoidal weights over ``ln lambda`` so the value is independent of
+    the grid spacing.  Applied to ``dln R`` (not ``ln R0``) as the L2 prior.
+    """
+    dln = jnp.diff(jnp.log(lam))
+    extent = jnp.sum(dln)
+    weights = jnp.concatenate([dln[:1], dln[:-1] + dln[1:], dln[-1:]]) / 2.0
+    return jnp.sum(weights * curve**2) / extent
+
+
 def _curve_smoothness(gp: GlobalParams, cfg: ModelConfig, bandset: BandSet):
     """The roughness penalty of ``ln R0`` and ``dln R`` in wavelength."""
     total = 0.0
@@ -251,7 +263,7 @@ def regularization_terms(
         "extinction": (
             cfg.smooth_ln_r0 * jnp.mean(jnp.diff(gp.ln_r0, 2) ** 2)
             + _curve_smoothness(gp, cfg, bandset)
-            + cfg.l2_dln_r * jnp.mean(gp.dln_r**2)
+            + cfg.smooth_r_lambda_0 * curve_p0(gp.dln_r, bandset.lam)
             # the learned dust-map scales (index 0 is a placeholder)
             + 0.5
             * jnp.mean(

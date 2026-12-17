@@ -416,9 +416,16 @@ class ModelConfig:
     #: integrals over ln(lambda) divided by the grid extent (as for the spectrum).
     #: A bump of amplitude 0.9 and width 0.02 in ln(lambda) has P1 ~ 12 and P2 ~ 5e4;
     #: a broad feature of amplitude 0.3 and width 0.3 only 0.09 and 1.5.
-    smooth_r_lambda_1: float = 0.0
-    smooth_r_lambda_2: float = 0.0
-    l2_dln_r: float = 1.0e-2
+    #: The values below are the v12 production defaults.
+    smooth_r_lambda_1: float = 2.0e-2
+    smooth_r_lambda_2: float = 1.0e-5
+    #: Coefficient of ``P0[dln R] = (1/L) int dlnR^2 dln(lambda)``.  Unlike
+    #: ``smooth_r_lambda_1``/``_2``, which apply to both ``ln R0`` and ``dln R``,
+    #: this L2 prior applies to ``dln R`` only; there is no P0 penalty on
+    #: ``ln R0``.  ``smooth_r_lambda_0 = 200`` makes the initial smooth
+    #: ``dln R`` tilt cost about 1.21 (its ``P0 = 0.00604``), equivalent to a
+    #: Gaussian width of ~0.05 in dln R.
+    smooth_r_lambda_0: float = 200.0
     sigma_zp: float = 0.02
     sigma_shape: float = 0.05
     #: Prior width on the XP absolute calibration, in magnitudes.  Looser than the

@@ -133,20 +133,55 @@ def test_curve_roughness_does_not_depend_on_the_grid_spacing():
     assert out[0][1] == pytest.approx(out[1][1], rel=0.03)
 
 
-def test_the_curve_penalties_reach_both_curves_and_default_to_off():
+def test_the_curve_penalties_reach_both_curves_and_have_v12_defaults():
     from ssm import train
 
     cfg, bandset, gp = _setup()[:3]
-    assert cfg.smooth_r_lambda_1 == 0.0 and cfg.smooth_r_lambda_2 == 0.0
-    cfg_on = ModelConfig(**TINY_CONFIG, smooth_r_lambda_1=1e-2, smooth_r_lambda_2=1e-5)
+    assert cfg.smooth_r_lambda_1 == pytest.approx(2.0e-2)
+    assert cfg.smooth_r_lambda_2 == pytest.approx(1.0e-5)
+    assert cfg.smooth_r_lambda_0 == pytest.approx(200.0)
+    cfg_on = ModelConfig(
+        **TINY_CONFIG, smooth_r_lambda_1=1e-2, smooth_r_lambda_2=1e-5,
+        smooth_r_lambda_0=200.0,
+    )
+    cfg_off = ModelConfig(
+        **TINY_CONFIG, smooth_r_lambda_1=0.0, smooth_r_lambda_2=0.0,
+        smooth_r_lambda_0=0.0,
+    )
     u = jnp.tile(jnp.asarray([0.1, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0]), (4, 1))
     gp = replace(gp, ln_r0=gp.ln_r0 + 0.3 * jnp.sin(jnp.arange(len(gp.ln_r0)) * 0.7),
                  dln_r=gp.dln_r + 0.2 * jnp.cos(jnp.arange(len(gp.dln_r)) * 0.9))
-    off = float(train.regularization_terms(gp, cfg, bandset, u)["extinction"])
+    off = float(train.regularization_terms(gp, cfg_off, bandset, u)["extinction"])
     on = float(train.regularization_terms(gp, cfg_on, bandset, u)["extinction"])
     assert on > off
     grad = jax.grad(lambda g: train.regularization_terms(g, cfg_on, bandset, u)["extinction"])(gp)
     assert float(jnp.abs(grad.ln_r0).max()) > 0 and float(jnp.abs(grad.dln_r).max()) > 0
+
+
+def test_curve_p0_matches_the_ccm89_scale_and_initial_tilt():
+    from ssm.extinction import initial_dln_r, initial_ln_r0
+    from ssm.train import curve_p0
+
+    cfg = ModelConfig()
+    grid = cfg.wavelength_grid()
+    lam = jnp.asarray(grid.lam)
+    p0_ccm = float(curve_p0(jnp.asarray(initial_ln_r0(grid)), lam))
+    p0_tilt = float(curve_p0(jnp.asarray(initial_dln_r(grid)), lam))
+    assert p0_ccm == pytest.approx(3.42517, rel=1.0e-4)
+    assert p0_tilt == pytest.approx(0.006038, rel=1.0e-3)
+    assert cfg.smooth_r_lambda_0 == pytest.approx(200.0)
+    assert cfg.smooth_r_lambda_0 * p0_tilt == pytest.approx(1.2076, rel=1.0e-2)
+
+
+def test_curve_p0_does_not_depend_on_the_grid_spacing():
+    from ssm.train import curve_p0
+
+    values = []
+    for n in (512, 1024):
+        lam = jnp.asarray(np.geomspace(3000.0, 54000.0, n))
+        x = jnp.log(lam / 40000.0)
+        values.append(float(curve_p0(0.9 * jnp.exp(-0.5 * (x / 0.05) ** 2), lam)))
+    assert values[0] == pytest.approx(values[1], rel=0.02)
 
 
 def test_the_penalty_hessian_matches_the_loss_terms():
@@ -165,7 +200,7 @@ def test_the_penalty_hessian_matches_the_loss_terms():
             p1, p2 = train.curve_roughness(c, jnp.asarray(bandset.lam))
             total = total + cfg.smooth_r_lambda_1 * p1 + cfg.smooth_r_lambda_2 * p2
         total = total + cfg.smooth_ln_r0 * jnp.mean(jnp.diff(q[:n], 2) ** 2)
-        return total + cfg.l2_dln_r * jnp.mean(q[n:] ** 2)
+        return total + cfg.smooth_r_lambda_0 * train.curve_p0(q[n:], jnp.asarray(bandset.lam))
 
     want = jax.hessian(curve_terms)(jnp.asarray(p))
     assert np.allclose(h, np.asarray(want), rtol=1e-3, atol=1e-4 * np.abs(h).max())

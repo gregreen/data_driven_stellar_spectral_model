@@ -167,7 +167,8 @@ def penalty_hessian(cfg, lam) -> np.ndarray:
     h = np.zeros((2 * n_wave, 2 * n_wave))
     h[:n_wave, :n_wave] = block
     h[n_wave:, n_wave:] = block - 2.0 * cfg.smooth_ln_r0 / (n_wave - 2) * d2_index.T @ d2_index
-    h[n_wave:, n_wave:] += 2.0 * cfg.l2_dln_r / n_wave * np.eye(n_wave)
+    weights = np.concatenate([dln[:1], dln[:-1] + dln[1:], dln[-1:]]) / 2.0
+    h[n_wave:, n_wave:] += 2.0 * cfg.smooth_r_lambda_0 / extent * np.diag(weights)
     return h
 
 
