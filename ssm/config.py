@@ -455,13 +455,14 @@ class ModelConfig:
     xp_use_offset: bool = False
     #: The model-wavelength range (nm) each XP operator is applied to.  The
     #: stored matrices cover 300-1200 nm; the likelihood restricts them at load
-    #: time to the instruments' nominal DR4 ranges, 330-680 nm for BP and
-    #: 640-1050 nm for RP (De Angeli et al. 2026, arXiv:2612.18888).  The BP
-    #: trim is tiny; the RP trim removes the 600-640 nm tail and is a deliberate
-    #: forward-model change (see ``notes/xp_projection_window.md`` and
+    #: time to each instrument's useful window.  The RP response outside
+    #: 640-1050 nm is not negligible for forward modelling: truncating to the
+    #: nominal 640-1050 nm range changes smooth-spectrum predictions by 7-16 %,
+    #: so RP is kept at the wider validated 600-1160 nm window.  The BP trim is
+    #: negligible (see ``notes/xp_projection_window.md`` and
     #: ``tests/test_xp_range.py``).
     xp_range_bp_nm: Tuple[float, float] = (330.0, 680.0)
-    xp_range_rp_nm: Tuple[float, float] = (640.0, 1050.0)
+    xp_range_rp_nm: Tuple[float, float] = (600.0, 1160.0)
     sigma_parallax_zp: float = 0.02
 
     # --- bookkeeping --------------------------------------------------------

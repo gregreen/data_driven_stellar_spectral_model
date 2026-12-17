@@ -66,7 +66,8 @@ def test_the_operator_grid_matches_the_configured_likelihood_window():
     """The standalone operator and the model-grid likelihood share one window."""
     config = ModelConfig()
     assert XP_GRID_NM["bp"] == tuple(config.xp_range_bp_nm) == (330.0, 680.0)
-    assert XP_GRID_NM["rp"] == tuple(config.xp_range_rp_nm) == (640.0, 1050.0)
+    # RP keeps the wider validated window; 640-1050 drops real response weight.
+    assert XP_GRID_NM["rp"] == tuple(config.xp_range_rp_nm) == (600.0, 1160.0)
 
 
 def test_the_stored_matrices_have_one_column_per_model_grid_point():

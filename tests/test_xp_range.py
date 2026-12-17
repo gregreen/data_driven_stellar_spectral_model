@@ -19,7 +19,7 @@ def _stored():
 
 
 @pytest.mark.parametrize(
-    "kind,window", [("bp", (330.0, 680.0)), ("rp", (640.0, 1050.0))]
+    "kind,window", [("bp", (330.0, 680.0)), ("rp", (600.0, 1160.0))]
 )
 def test_the_columns_lie_inside_the_window(kind, window):
     p = gaia_xp.load_projection(kind, config=ModelConfig())
@@ -44,7 +44,7 @@ def test_the_restricted_matrix_is_the_requested_column_slice():
     data = _stored()
     lam = data["lam_model_angstrom"] / 10.0
     start, stop = (int(v) for v in data["model_slice"])
-    for kind, window in (("bp", (330.0, 680.0)), ("rp", (640.0, 1050.0))):
+    for kind, window in (("bp", (330.0, 680.0)), ("rp", (600.0, 1160.0))):
         p = gaia_xp.load_projection(kind, config=ModelConfig())
         lam_nm = lam[start:stop]
         inside = np.flatnonzero((lam_nm >= window[0]) & (lam_nm <= window[1]))
@@ -56,16 +56,16 @@ def test_the_restricted_matrix_is_the_requested_column_slice():
 
 @pytest.mark.parametrize(
     "kind,old_window,tolerance",
-    [("bp", (300.0, 700.0), 1.0e-3), ("rp", (600.0, 1160.0), 2.0e-1)],
+    [("bp", (300.0, 700.0), 1.0e-3), ("rp", (640.0, 1050.0), 2.0e-1)],
 )
 def test_trimming_changes_the_prediction_by_a_documented_amount(
     kind, old_window, tolerance
 ):
-    """The recommended window is a deliberate forward-model change, not a no-op.
+    """The current window is a deliberate forward-model choice.
 
-    BP is nearly unaffected; RP drops the uncalibrated 600-640 nm tail, which
-    shifts a 6000 K blackbody's coefficient vector by ~10% (see
-    notes/xp_projection_window.md).
+    BP is nearly unaffected by widening to 300-700; RP is restored to 600-1160
+    because truncating to 640-1050 changes smooth-spectrum predictions by
+    7-16% (see notes/xp_projection_window.md).
     """
     new = gaia_xp.load_projection(kind, config=ModelConfig())
     old = gaia_xp.load_projection(

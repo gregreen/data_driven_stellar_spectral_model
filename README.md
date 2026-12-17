@@ -259,13 +259,13 @@ ssm download-xp --cancel-pending     # abort this account's unfinished jobs
 drains them before starting.
 
 **The window.**  The stored operators cover 300-1200 nm, but each instrument is
-applied only to its nominal DR4 range (`ModelConfig.xp_range_bp_nm =
-(330, 680)`, `xp_range_rp_nm = (640, 1050)`, the instrument ranges quoted by
-De Angeli et al. 2026): 128 of 245 columns for BP and 88 for RP.  The BP trim
-changes the predicted coefficients by ~3e-4 of their size, while the RP trim
-removes the uncalibrated 600-640 nm tail and changes a 6000 K blackbody's
-coefficient vector by ~10% -- a deliberate forward-model change, recorded in
-`notes/xp_projection_window.md` (`tests/test_xp_range.py`).
+applied only to its useful window (`ModelConfig.xp_range_bp_nm = (330, 680)`,
+`xp_range_rp_nm = (600, 1160)`): 128 of 245 columns for BP and 117 for RP.  The
+BP trim changes the predicted coefficients by ~3e-4 of their size.  RP is kept
+at the wider validated 600-1160 nm range because the GaiaXPy instrument model
+has real response in 600-640 nm and beyond 1050 nm; truncating RP to 640-1050
+changes smooth-spectrum predictions by 7-16% and visibly distorts the fit (see
+`notes/xp_projection_window.md` and `tests/test_xp_range.py`).
 
 **The observable.**  `observables/gaia_xp.py` implements the linear projection
 `c = P f_lambda` with a whitening by the coefficient covariance, and the

@@ -69,10 +69,10 @@ XP_N_COEFFICIENTS = {"bp": 51, "rp": 55}
 #: is ever resampled: interpolating ``P`` changes the integral, because its
 #: columns are basis-function responses that oscillate on the grid scale.
 #:
-#: These are the nominal DR4 ranges (De Angeli et al. 2026) and match
-#: ``ModelConfig.xp_range_{bp,rp}_nm``; the model-grid likelihood operator is
-#: restricted to the same window at load time by ``observables.gaia_xp``.
-XP_GRID_NM = {"bp": (330.0, 680.0), "rp": (640.0, 1050.0)}
+#: These match ``ModelConfig.xp_range_{bp,rp}_nm``.  RP uses the wider
+#: 600-1160 nm range because the GaiaXPy instrument model has real response in
+#: 600-640 nm and beyond 1050 nm; see ``notes/xp_projection_window.md``.
+XP_GRID_NM = {"bp": (330.0, 680.0), "rp": (600.0, 1160.0)}
 XP_N_POINTS = 128
 
 #: Where the matrices live. ``observables.gaia_xp`` reads ``P_<band>.npy`` from
