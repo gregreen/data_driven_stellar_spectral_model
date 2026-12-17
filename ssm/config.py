@@ -322,8 +322,9 @@ class ModelConfig:
     #: one pass over the stars with global parameters frozen and ``n_gn_steps``
     #: Gauss-Newton steps per star to settle the per-star latents (especially xi)
     #: before ``dln_r`` moves.  ``"latent"``: the same subset with the per-star
-    #: Gauss-Newton solve switched on, calibration still frozen.  ``"full"``:
-    #: everything free, every star.  See ``ssm.train.STAGES``.
+    #: Gauss-Newton solve switched on, calibration still frozen.
+    #: ``"latent_init_all"``: one all-star latent-only pass before ``full``.
+    #: ``"full"``: everything free, every star.  See ``ssm.train.STAGES``.
     stage: str = "full"
     #: A run directory whose ``params.npz`` (and latents) this run starts from.
     #: Continue a killed run from its last checkpoint (same run name): parameters, latents

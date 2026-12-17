@@ -1,20 +1,23 @@
-"""The four training stages, back to back: frozen -> latent_init -> latent -> full.
+"""The five training stages, back to back.
 
-    stage 1   ``frozen``      high-quality stars, per-star values and calibration fixed
-    stage 1b  ``latent_init`` high-quality stars, per-star Gauss-Newton only, globals frozen
-    stage 1.5 ``latent``      the same stars, per-star Gauss-Newton on, calibration fixed
-    stage 2   ``full``        every star, everything free (calibration on its ramp)
+    _s1a  ``frozen``           high-quality stars, per-star values and calibration fixed
+    _s1b  ``latent_init``      high-quality stars, per-star Gauss-Newton only, globals frozen
+    _s1c  ``latent``          high-quality stars, per-star Gauss-Newton on, calibration fixed
+    _s2a  ``latent_init_all``  all stars, per-star Gauss-Newton only, globals frozen
+    _s2b  ``full``             every star, everything free (calibration on its ramp)
 
-``latent_init`` is one pass over the high-quality subset with multiple GN steps
-per star (default 8) and no global updates; stars are independent when the
-globals are frozen, so a second epoch would only reread the same data.  It
-warm-starts from ``frozen`` and settles the per-star latents, especially xi,
-before ``latent`` frees ``dln_r`` and the other globals.
+The ``_s1*`` phases train on the high-quality subset; the ``_s2*`` phases use
+all stars.  ``latent_init`` and ``latent_init_all`` are single passes with
+multiple GN steps per star (default 8) and no global updates; stars are
+independent when the globals are frozen, so a second epoch would only reread
+the same data.  ``latent_init_all`` occurs just before the full stage so that
+non-HQ stars settle their latents before any global parameter moves.
 
 Each stage warm-starts from the previous one (``init_from``) and writes its own run
-directory ``<prefix>_s1`` / ``_s1b`` / ``_s15`` / ``_s2``, so a failure part-way
-leaves the earlier stages intact -- and every stage checkpoints at each progress
-step.  The stages share every hyperparameter except the ones that define them.
+directory ``<prefix>_s1a`` / ``_s1b`` / ``_s1c`` / ``_s2a`` / ``_s2b``, so a
+failure part-way leaves the earlier stages intact -- and every stage checkpoints
+at each progress step.  The stages share every hyperparameter except the ones
+that define them.
 
     python scripts/train_pipeline.py --prefix xp318k_v9 \\
         --observations data/observations_xp318k.h5 --epochs 2500 1500 800
@@ -30,7 +33,13 @@ from pathlib import Path
 from ssm.config import MODELS_DIR, ModelConfig
 from ssm.train import train
 
-STAGES = (("frozen", "s1"), ("latent_init", "s1b"), ("latent", "s15"), ("full", "s2"))
+STAGES = (
+    ("frozen", "s1a"),
+    ("latent_init", "s1b"),
+    ("latent", "s1c"),
+    ("latent_init_all", "s2a"),
+    ("full", "s2b"),
+)
 
 
 def main() -> None:
@@ -39,9 +48,11 @@ def main() -> None:
     parser.add_argument("--observations", required=True)
     parser.add_argument("--epochs", type=int, nargs=3, required=True,
                         metavar=("FROZEN", "LATENT", "FULL"),
-                        help="epochs for frozen/latent/full; _s1b is always one pass")
+                        help="epochs for frozen/latent/full; _s1b and _s2a are always one pass")
     parser.add_argument("--s1b-gn-steps", type=int, default=8,
                         help="Gauss-Newton steps per star in the one-pass _s1b stage (default: 8)")
+    parser.add_argument("--s2a-gn-steps", type=int, default=8,
+                        help="Gauss-Newton steps per star in the one-pass _s2a stage (default: 8)")
     parser.add_argument("--batch-size", type=int, default=8192)
     parser.add_argument("--progress-every", type=int, default=2000)
     parser.add_argument("--val-every", type=int, default=100)
@@ -63,6 +74,7 @@ def main() -> None:
         "frozen": args.epochs[0],
         "latent_init": 1,
         "latent": args.epochs[1],
+        "latent_init_all": 1,
         "full": args.epochs[2],
     }
     previous = None
@@ -80,6 +92,8 @@ def main() -> None:
         }
         if stage == "latent_init":
             overrides["n_gn_steps"] = args.s1b_gn_steps
+        elif stage == "latent_init_all":
+            overrides["n_gn_steps"] = args.s2a_gn_steps
         cfg = ModelConfig(
             **overrides,
             stage=stage,

@@ -76,6 +76,18 @@ def test_latent_only_chunks_cover_every_star_including_the_tail():
     assert np.array_equal(np.concatenate(chunks), indices)
 
 
+def test_latent_init_all_stage_is_all_star_latent_only(setup):
+    cfg, _, gp = setup
+    spec = train.STAGES["latent_init_all"]
+    assert spec["fit_latents"] is True
+    assert spec["subset"] is False
+    assert spec.get("latent_only") is True
+    assert spec["free"] == ()
+    labels = train.param_labels(gp, spec["free"])
+    assert set(jax.tree_util.tree_leaves(labels)) == {"frozen"}
+    assert train.stage_spec(ModelConfig(stage="latent_init_all")) is spec
+
+
 def test_a_frozen_leaf_does_not_move_and_does_not_slow_the_others(setup):
     cfg, _, gp = setup
     cfg = ModelConfig(**TINY_CONFIG, stage="frozen")

@@ -362,6 +362,10 @@ def cmd_train(args):
         overrides["stage"] = args.stage
     if args.init_from is not None:
         overrides["init_from"] = args.init_from
+    if getattr(args, "n_gn_steps", None) is not None:
+        overrides["n_gn_steps"] = args.n_gn_steps
+    elif args.stage in ("latent_init", "latent_init_all"):
+        overrides.setdefault("n_gn_steps", 8)
     cfg = ModelConfig(**overrides)
     cfg.run_name = args.run_name
     if Path(FILTERS_PATH).exists() is False:
@@ -689,16 +693,23 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("train", help="interlaced Adam + Gauss-Newton")
     sp.add_argument(
         "--stage",
-        choices=["frozen", "latent", "full"],
+        choices=["frozen", "latent_init", "latent", "latent_init_all", "full"],
         default=None,
         help="frozen: stars+calibration fixed (high-quality subset); "
-        "latent: stars free, calibration fixed (subset); full: everything (default)",
+        "latent_init: one per-star Gauss-Newton pass only (subset); "
+        "latent: stars free, calibration fixed (subset); "
+        "latent_init_all: one per-star Gauss-Newton pass only (all stars); "
+        "full: everything (default)",
     )
     sp.add_argument("--init-from", default=None, help="run directory to start from")
     sp.add_argument("--run-name", default="debug")
     sp.add_argument("--epochs", type=int, default=None)
     sp.add_argument("--batch-size", type=int, default=None)
     sp.add_argument("--learning-rate", type=float, default=None)
+    sp.add_argument(
+        "--n-gn-steps", type=int, default=None,
+        help="Gauss-Newton steps per star per batch (latent_init/latent_init_all default: 8)",
+    )
     _add_grid_flags(sp)
     sp.add_argument("--max-stars", type=int, default=None)
     sp.add_argument("--observations", default=None)

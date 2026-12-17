@@ -320,6 +320,15 @@ STAGES = {
         free=("net", "ln_r0", "dln_r", "dust_scale"),
         subset=True,
     ),
+    # The same one-pass latent-only warm-up as ``latent_init``, but for every
+    # star.  Non-HQ stars enter the Gauss-Newton solve for the first time here,
+    # before the full stage lets the global parameters move.
+    "latent_init_all": dict(
+        fit_latents=True,
+        free=(),
+        subset=False,
+        latent_only=True,
+    ),
     "full": dict(fit_latents=True, free=GROUPS, subset=False),
 }
 
