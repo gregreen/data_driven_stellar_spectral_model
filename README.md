@@ -639,7 +639,13 @@ spectrum is regularized by a slope penalty (`smooth_lambda_1` = 1) and a curvatu
 (`smooth_nn_only`), and by penalties on the stellar-type gradient (`smooth_theta_1` =
 `smooth_theta_2` = 1); see the notes in `ModelConfig` for the sweeps behind them
 (`scripts/ir_penalty_sweep.py`).  The extinction curve has no tie to CCM89 (that only
-supplies the starting point): `ln R0` has a second-difference penalty and `dln R` an L2 penalty.
+supplies the starting point): `ln R0` and `dln R` have slope and curvature
+penalties, and `dln R` has the L2 penalty `smooth_r_lambda_0` $P_0[\Delta\ln R]$,
+where $P_0[f] = (1/L)\int f^2\,d\ln\lambda$ and `smooth_r_lambda_0 = 200` was
+calibrated so the initial smooth `dln R` tilt pays about 1.2.  There is no $P_0$ penalty on
+`ln R0`.  The physical extinction-shape coordinate is
+$\xi = \xi_{\max}\tanh(\xi_{\mathrm{raw}}/\xi_{\max})$ with a Gaussian prior on
+`xi_raw`; `xi_max = 3`.
 
 `scripts/extinction_curve_diagnostics.py <run>` says what constrains the learned
 extinction curve: the information each observable puts on it, band by band, and which stars
@@ -669,10 +675,10 @@ Every `progress_every` steps (and at the end) the run directory gets three figur
 * `parameters_{step:06d}.png` (`parameters.png` at the end): a 4 x 4 grid of per-star
   latent diagnostics for the active stage pool: Kiel diagram with prior-density
   contours, 1D histograms of the four stellar parameters and of distance, extinction
-  and $\xi$ (with the hard bounds marked), the marginal prior scores
+  and $\xi$ (with the smooth saturation limits marked), the marginal prior scores
   $(\theta_i-m_i)/\sigma_i$ against $N(0,1)$, 2D densities $(\xi,E)$ and
   $(s_{\log g},s_{\rm parallax})$, the dust-prior $E$ score, and the fraction of the
-  pool at each hard latent bound.
+  pool at each hard latent bound plus the near-saturation fraction of $\xi$.
 
 *Diagnostic:* on a small or under-trained model, $E$ absorbs any spectral-shape
 error the network has not yet learned (a blackbody is bluer than a real star, so

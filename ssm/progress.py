@@ -50,8 +50,8 @@ SPECTRUM_TEFF = tuple(np.geomspace(3000.0, 20000.0, 8).round(0))
 #: Metallicities for the ratio panel.
 SPECTRUM_FEH = tuple(np.linspace(-2.5, 0.5, 7))
 
-#: Values of ``xi`` for the extinction-curve panel.  The prior is ``N(0, 1)``, so
-#: this spans four prior standard deviations.
+#: Physical values of ``xi`` for the extinction-curve panel, spanning the
+#: central four standard deviations of the prior near the origin.
 EXTINCTION_XI = tuple(np.linspace(-2.0, 2.0, 9))
 
 #: Observable deviances in the history, with the colour each is drawn in.
@@ -184,6 +184,8 @@ def _panel_loss(ax, history, penalty_groups, *, linear_penalty: bool, x_min=None
     other.set_yscale("linear" if linear_penalty else "log")
     other.set_ylabel("penalty", fontsize=8, color="0.35")
     other.tick_params(labelsize=7)
+    ax.grid(alpha=0.1)
+    other.grid(alpha=0.1, axis="y", ls=":")
     return ax, other
 
 
@@ -237,7 +239,7 @@ def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
         r"solar [Fe/H], [$\alpha$/Fe], main-sequence $\log g$", fontsize=8
     )
     ax.tick_params(labelsize=7)
-    ax.grid(alpha=0.2)
+    ax.grid(alpha=0.1)
     fig.colorbar(
         ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation="horizontal",
         pad=0.10, fraction=0.07, label=r"$T_\mathrm{eff}$ (1000 K)",
@@ -262,7 +264,7 @@ def _spectrum_panels(fig, gx, gy, axes, gp, cfg, bandset):
     ax.set_xlabel(r"wavelength [$\mathrm{\mu}$m]", fontsize=8)
     ax.set_title("metallicity, solar-like otherwise", fontsize=8)
     ax.tick_params(labelsize=7)
-    ax.grid(alpha=0.2)
+    ax.grid(alpha=0.1)
     fig.colorbar(
         ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation="horizontal",
         pad=0.10, fraction=0.07, label="[Fe/H]",
@@ -291,7 +293,7 @@ def _panel_deviances(ax, history) -> None:
     ax.set_ylabel(r"mean $-2\ln L$ per star with the observable", fontsize=8)
     ax.set_title("deviance by observable", fontsize=9)
     ax.tick_params(labelsize=7)
-    ax.grid(alpha=0.2, which="both", lw=0.4)
+    ax.grid(alpha=0.1, which="both", lw=0.4)
 
 
 def _extinction_panel(fig, ax, gp, bandset) -> None:
@@ -331,7 +333,7 @@ def _extinction_panel(fig, ax, gp, bandset) -> None:
     ax.set_xlabel(r"wavelength [$\mathrm{\mu}$m]", fontsize=8)
     ax.set_title(r"extinction curve", fontsize=8)
     ax.tick_params(labelsize=7)
-    ax.grid(alpha=0.2, which="both", lw=0.4)
+    ax.grid(alpha=0.1, which="both", lw=0.4)
     ax.legend(fontsize=6, loc="upper right")
     fig.colorbar(
         ScalarMappable(norm=norm, cmap=cmap), ax=ax, orientation="horizontal",

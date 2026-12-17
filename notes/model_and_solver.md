@@ -60,6 +60,44 @@ Diagnostic: on an under-trained model `E` absorbs spectral-shape error (a
 blackbody is bluer than a real star, so the fit reddens it).  A large median
 `E` therefore usually means the intrinsic spectrum has not converged yet.
 
+## Extinction-curve regularization and `xi_raw`
+
+On the model grid, define the log-wavelength integrals normalized by the grid
+extent $L = \int d\ln\lambda$:
+
+$$
+P_0[f] = \frac{1}{L}\int f^2\,d\ln\lambda,
+\qquad
+P_1[f] = \frac{1}{L}\int\left(\frac{df}{d\ln\lambda}\right)^2 d\ln\lambda,
+\qquad
+P_2[f] = \frac{1}{L}\int\left(\frac{d^2f}{d\ln\lambda^2}\right)^2 d\ln\lambda .
+$$
+
+`ln_r0` and `dln_r` both receive the slope and curvature penalties
+$smooth_r_lambda_1 P_1 + smooth_r_lambda_2 P_2$.  Only `dln_r` receives the
+L2 penalty `smooth_r_lambda_0` $P_0[\Delta\ln R]$, with `smooth_r_lambda_0 = 200` in the config.
+The initial `dln_r` tilt has $P_0 = 0.00604$, so its initial penalty is about
+1.21; this corresponds to a Gaussian width of roughly 0.05 in $\Delta\ln R$.
+There is no $P_0$ penalty on `ln_r0`.  `smooth_ln_r0` remains the legacy
+pixel-space second-difference penalty; it is not grid-spacing independent.
+
+Physical $\xi$ is derived from the unconstrained latent coordinate `xi_raw`
+by
+
+$$
+\xi = \xi_{\max}\tanh\left(\frac{\xi_{\mathrm{raw}}}{\xi_{\max}}\right),
+\qquad
+\xi_{\mathrm{raw}} \sim \mathcal{N}(0, \xi_{\mathrm{scale}}^2),
+$$
+
+with $\xi_{\max} = 3$ and $\xi_{\mathrm{scale}} = 1$.  The Gaussian prior on
+`xi_raw` prevents the dimensionless coordinate from diverging where the
+likelihood becomes flat near saturation.  `xi_raw` is not hard-clipped by
+`clip_latent`; the other six latent coordinates retain their bounds.  The
+degeneracy $\ln R_0 \to \ln R_0 + c\,\Delta\ln R$, $\xi \to \xi - c$
+is broken jointly by the Gaussian prior on `xi_raw` (which centers it) and the
+L2 penalty on `dln_r` (which fixes the amplitude of the shape response).
+
 ## Units
 
 * Photometric likelihoods stay in the catalog's native space: flux

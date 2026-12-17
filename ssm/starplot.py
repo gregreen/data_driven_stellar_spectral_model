@@ -743,7 +743,7 @@ def _draw_zscores(axis, series) -> None:
     axis.set_xlabel("coefficient index  (BP then RP)", fontsize=7)
     axis.set_ylabel(r"$(c_i - (P\hat f)_i)/\sigma_i$", fontsize=7)
     axis.tick_params(labelsize=6.5)
-    axis.grid(alpha=0.2, lw=0.4)
+    axis.grid(alpha=0.1, lw=0.4)
 
 
 def plot_star(
@@ -884,7 +884,7 @@ def plot_star(
         r"$f_\lambda$ [$10^{-18}$ W m$^{-2}$ nm$^{-1}$]", fontsize=8
     )
     ax.tick_params(labelsize=7)
-    ax.grid(alpha=0.2, which="both", lw=0.4)
+    ax.grid(alpha=0.1, which="both", lw=0.4)
     ax.text(
         0.50, 0.02, _parameter_label(data, bandset), transform=ax.transAxes,
         va="bottom", ha="center", fontsize=6.5,
