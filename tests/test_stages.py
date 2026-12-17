@@ -11,7 +11,14 @@ import jax.numpy as jnp  # noqa: E402
 from ssm import model, train  # noqa: E402
 from ssm.config import TINY_CONFIG, ModelConfig  # noqa: E402
 from ssm.filters import BandSet  # noqa: E402
-from ssm.subset import high_quality  # noqa: E402
+from ssm.subset import (  # noqa: E402
+    giant_parallax_snr_limit,
+    high_quality,
+    hot_parallax_snr_limit,
+    parallax_snr_limit,
+    sigma_feh_limit,
+    sigma_teff_limit,
+)
 
 
 def _bandset(grid):
@@ -141,7 +148,8 @@ def _table(**kw):
     n = 4
     cov = np.tile(np.diag([0.01, 0.01, 0.01, 0.01]), (n, 1, 1))
     base = {
-        "prior_mean": np.zeros((n, 4)),
+        # Teff = 5000 K, [Fe/H] = 0, logg = 4 (dwarf), [alpha/Fe] = 0
+        "prior_mean": np.tile([0.0, 0.0, 4.0, 0.0], (n, 1)),
         "prior_cov": cov,
         "measured": np.ones((n, 4), dtype=bool),
         "parallax": np.full(n, 1.0),
@@ -154,13 +162,35 @@ def _table(**kw):
     return base
 
 
+def _teff_table(teff, logg, **kw):
+    """All-passing table with chosen Teff (K) and logg values."""
+    teff = np.atleast_1d(np.asarray(teff, dtype=float))
+    logg = np.atleast_1d(np.asarray(logg, dtype=float))
+    n = len(teff)
+    prior_mean = np.zeros((n, 4))
+    prior_mean[:, 0] = 5.0 * np.log(teff / 5000.0)
+    prior_mean[:, 2] = logg
+    base = {
+        "prior_mean": prior_mean,
+        "prior_cov": np.tile(np.diag([0.01, 0.01, 0.01, 0.01]), (n, 1, 1)),
+        "measured": np.ones((n, 4), dtype=bool),
+        "parallax": np.full(n, 1.0),
+        "parallax_error": np.full(n, 0.05),
+        "use_parallax": np.ones(n, dtype=bool),
+        "E_tier": np.ones(n, dtype=int),
+        "E_sigma": np.full(n, 0.02),
+    }
+    base.update(kw)
+    return base
+
+
 def test_the_high_quality_subset_needs_parameters_parallax_and_a_dust_tier():
     assert high_quality(_table()).tolist() == [True, True, True, False]
 
 
 def test_each_cut_removes_a_star():
     cov = _table()["prior_cov"].copy()
-    cov[0, 0, 0] = 0.3**2   # sigma(theta_0) 0.3 -> Teff sigma 300 K at 5000 K
+    cov[0, 0, 0] = 0.4**2   # sigma(theta_0) 0.4 -> Teff sigma 400 K at 5000 K
     cov[1, 1, 1] = 0.3**2   # [Fe/H] sigma 0.3
     cov[2, 2, 2] = 0.3**2   # logg sigma 0.3
     keep = high_quality(_table(prior_cov=cov))
@@ -178,3 +208,54 @@ def test_unmeasured_axes_fail_the_subset():
     measured = np.ones((4, 4), dtype=bool)
     measured[0, 1] = False
     assert high_quality(_table(measured=measured)).tolist() == [False, True, True, False]
+
+
+def test_the_temperature_cut_scales_with_teff():
+    assert sigma_teff_limit(5000.0) == pytest.approx(350.0)
+    assert sigma_teff_limit(15000.0) == pytest.approx(850.0)
+    assert sigma_teff_limit(30000.0) == pytest.approx(1600.0)
+
+    # At 15000 K the limit is 850 K; sigma(theta_0) = 5 * 800 / 15000.
+    obs = _teff_table([15000.0, 15000.0], [4.0, 4.0])
+    cov = obs["prior_cov"].copy()
+    cov[0, 0, 0] = (5.0 * 800.0 / 15000.0) ** 2
+    cov[1, 0, 0] = (5.0 * 900.0 / 15000.0) ** 2
+    assert high_quality({**obs, "prior_cov": cov}).tolist() == [True, False]
+
+
+def test_the_metal_uncertainty_cut_relaxes_for_hot_stars():
+    assert sigma_feh_limit(5000.0) == pytest.approx(0.2)
+    assert sigma_feh_limit(8000.0) == pytest.approx(0.2)
+    assert sigma_feh_limit(15000.0) == pytest.approx(0.5)
+    assert sigma_feh_limit(30000.0) == pytest.approx(0.5)
+    assert 0.2 < sigma_feh_limit(11500.0) < 0.5
+
+    obs = _teff_table([5000.0, 15000.0, 15000.0], [4.0, 4.0, 4.0])
+    cov = obs["prior_cov"].copy()
+    cov[0, 1, 1] = 0.4**2
+    cov[1, 1, 1] = 0.4**2
+    cov[2, 1, 1] = 0.6**2
+    assert high_quality({**obs, "prior_cov": cov}).tolist() == [False, True, False]
+
+
+def test_the_parallax_cut_relaxes_but_never_below_five():
+    assert hot_parallax_snr_limit(8000.0) == pytest.approx(10.0)
+    assert hot_parallax_snr_limit(15000.0) == pytest.approx(5.0)
+    assert hot_parallax_snr_limit(30000.0) == pytest.approx(5.0)
+    assert giant_parallax_snr_limit(4.0) == pytest.approx(10.0)
+    assert giant_parallax_snr_limit(3.0) == pytest.approx(10.0)
+    assert giant_parallax_snr_limit(2.0) == pytest.approx(5.0)
+    assert giant_parallax_snr_limit(1.0) == pytest.approx(5.0)
+    assert 5.0 < hot_parallax_snr_limit(11500.0) < 10.0
+    assert 5.0 < giant_parallax_snr_limit(2.5) < 10.0
+    assert parallax_snr_limit(15000.0, 1.0) == pytest.approx(5.0)
+    assert parallax_snr_limit(11500.0, 2.5) == pytest.approx(
+        min(hot_parallax_snr_limit(11500.0), giant_parallax_snr_limit(2.5))
+    )
+
+    # S/N 6 passes for a hot dwarf and a cool giant, but not for a cool dwarf;
+    # S/N 4 never passes.
+    obs = _teff_table([5000.0, 15000.0, 5000.0], [4.0, 4.0, 1.0])
+    err = np.full(3, 1.0 / 6.0)
+    assert high_quality({**obs, "parallax_error": err}).tolist() == [False, True, True]
+    assert high_quality({**obs, "parallax_error": np.full(3, 1.0 / 4.0)}).tolist() == [False, False, False]

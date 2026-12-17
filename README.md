@@ -613,10 +613,18 @@ unless `$SSM_OBSERVATIONS` or `--observations` says otherwise.)
 | `_s2a` | `latent_init_all` | free (Gauss-Newton only), all priors on; one pass with 8 GN steps per star | nothing global (all global parameters frozen) | all stars |
 | `_s2b` | `full` | free | everything, calibration on its freeze/ramp schedule | all stars |
 
-The high-quality subset (`ssm/subset.py`, after Zhang, Green & Rix 2023):
-$\sigma_{T_\mathrm{eff}} < 200$ K, $\sigma_{[\mathrm{Fe/H}]},\sigma_{\log g} < 0.2$,
-$\varpi/\sigma_\varpi > 10$ with a clean RUWE, and a dust-map prior.  Each stage
-starts from the previous one with `--init-from models/<run>`.
+The high-quality subset (`ssm/subset.py`, after Zhang, Green & Rix 2023) uses
+continuous threshold functions rather than three flat cuts:
+$\sigma_{T_\mathrm{eff}} < 100\,\mathrm{K} + 0.05\,T_\mathrm{eff}$,
+$\sigma_{\log g} < 0.2$, and
+$\sigma_{[\mathrm{Fe/H}]} < 0.2 + 0.3\,s((T_\mathrm{eff}-8000)/7000)$ dex,
+where $s$ is a clamped smoothstep.  The parallax requirement is
+$\varpi/\sigma_\varpi > 10 - 5\,s((T_\mathrm{eff}-8000)/7000)$ for hot stars
+and $> 10 - 5\,s(3-\log g)$ for giants, i.e. it relaxes smoothly to a floor of
+5 for $T_\mathrm{eff} \ge 15000$ K or $\log g \le 2$, with a clean RUWE and a
+dust-map prior still required.  Each stage starts from the previous one with
+`--init-from models/<run>`.  The `_s1*` phases use the high-quality subset; the
+`_s2*` phases use all stars.
 
 The whole chain runs with `scripts/train_pipeline.py --prefix <name> --observations
 <file> --epochs <frozen> <latent> <full>`: five runs (`<name>_s1a`, `_s1b`, `_s1c`, `_s2a`, `_s2b`),
