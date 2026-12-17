@@ -26,7 +26,7 @@ import numpy as np
 
 from .calibration import effective_sigma, student_t_deviance
 from .config import EXTINCTION_REF_WAVELENGTH
-from .extinction import extinction_ratio
+from .extinction import extinction_ratio, xi_from_raw
 from .latent import prior_block, solve_batch
 from .model import latent_ln_f
 from .observables import gaia_xp, photometry
@@ -108,8 +108,9 @@ def information_map(gp, cfg, bandset, obs, latent, indices, weights=None, *, bat
         jac = jax.jacrev(residual)(jnp.zeros(n_wave))
         wts = {k: b.w for k, b in _blocks(spectrum, ob, cfg, bandset).items()}
         # ``E R(lambda | xi)``: the sensitivity of ln f to ln R, per wavelength
-        s = jnp.exp(u[5]) * extinction_ratio(gp.ln_r0, gp.dln_r, u[6][None], lam)[0]
-        g = jnp.stack([s, u[6] * s])                                  # (2, n_wave)
+        xi = xi_from_raw(u[6], cfg.xi_max)
+        s = jnp.exp(u[5]) * extinction_ratio(gp.ln_r0, gp.dln_r, xi[None], lam)[0]
+        g = jnp.stack([s, xi * s])                                    # (2, n_wave)
         out = {}
         for name, j in jac.items():
             a = (j * wts[name][:, None]).T @ j                    # (n_wave, n_wave)

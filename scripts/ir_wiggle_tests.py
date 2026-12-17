@@ -152,7 +152,7 @@ def test2(gp, cfg, bandset, obs, latent, indices, *, run_dir, maxiter, smooth_si
     import jax.numpy as jnp
     from scipy.optimize import minimize
 
-    from ssm.extinction import extinction_ratio
+    from ssm.extinction import extinction_ratio, xi_from_raw
     from ssm.latent import evaluate_spectrum
     from ssm.observables import gaia_xp, photometry
     from ssm.observables.base import Spectrum
@@ -175,7 +175,8 @@ def test2(gp, cfg, bandset, obs, latent, indices, *, run_dir, maxiter, smooth_si
         for star in indices:
             ob = f64({k: v[star] for k, v in host.items()})
             u = jnp.asarray(latent[star], dtype=jnp.float64)
-            ratio = extinction_ratio(gp64.ln_r0, gp64.dln_r, u[6][None], lam)[0]
+            xi_phys = xi_from_raw(u[6], cfg.xi_max)
+            ratio = extinction_ratio(gp64.ln_r0, gp64.dln_r, xi_phys[None], lam)[0]
             shift = -2.0 * u[4] - jnp.exp(u[5]) * ratio
 
             def deviance(x):

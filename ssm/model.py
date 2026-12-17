@@ -19,7 +19,7 @@ import numpy as np
 
 from .calibration import Calibration, init_calibration
 from .config import ModelConfig, WavelengthGrid
-from .extinction import extinction_ratio, initial_dln_r, initial_ln_r0
+from .extinction import extinction_ratio, initial_dln_r, initial_ln_r0, xi_from_raw
 from .filters import BandSet
 from .network import (
     forward,
@@ -158,11 +158,15 @@ def intrinsic_ln_f(gp: GlobalParams, theta, cfg: ModelConfig, lam):
 
 
 def latent_ln_f(gp: GlobalParams, u, cfg: ModelConfig, lam):
-    """``ln f_lambda`` for one latent vector ``u`` (shape ``(7,)``) or a batch."""
+    """``ln f_lambda`` for one latent vector ``u`` (shape ``(7,)``) or a batch.
+
+    Latent slot 6 stores the unconstrained ``xi_raw``; the physical extinction
+    family coordinate is ``xi = xi_max * tanh(xi_raw / xi_max)``.
+    """
     theta = u[..., :4]
     ln_f_intrinsic = intrinsic_ln_f(gp, theta, cfg, lam)
 
-    xi = u[..., 6]
+    xi = xi_from_raw(u[..., 6], cfg.xi_max)
     ratio = extinction_ratio(gp.ln_r0, gp.dln_r, xi, lam)
     extinction = jnp.exp(u[..., 5])[..., None] * ratio
 
@@ -174,11 +178,12 @@ def initial_latent(
     parallax_mas: np.ndarray,
     *,
     extinction: float = 0.1,
-    xi: float = 0.0,
+    xi_raw: float = 0.0,
 ) -> np.ndarray:
-    """``(theta, ln r, ln E, xi)`` initialized from the catalog and parallax.
+    """``(theta, ln r, ln E, xi_raw)`` initialized from catalog and parallax.
 
     ``r`` is in kpc, so a parallax of 1 mas corresponds to ``ln r = 0``.
+    ``xi_raw = 0`` corresponds to physical ``xi = 0``.
     """
     parallax = np.asarray(parallax_mas, dtype=float)
     # 1 mas -> 1 kpc is the neutral guess for a star without a usable parallax.
@@ -188,5 +193,5 @@ def initial_latent(
     latent[:, :4] = theta
     latent[:, 4] = ln_r
     latent[:, 5] = np.log(extinction)
-    latent[:, 6] = xi
+    latent[:, 6] = xi_raw
     return latent

@@ -115,7 +115,7 @@ LATENT_NAMES: Tuple[str, ...] = (
     "theta_3",
     "ln_r",
     "ln_E",
-    "xi",
+    "xi_raw",
 )
 N_LATENT = len(LATENT_NAMES)
 
@@ -228,6 +228,8 @@ class ModelConfig:
     #: ``E`` has **no prior**: the model maximizes the joint likelihood, and the
     #: extinction of each star is determined by its data.  A future version may
     #: add a prior from a 3-D dust map (e.g. Bayestar19) and CSFD.
+    #: Gaussian prior width on the unconstrained coordinate ``xi_raw``, where
+    #: physical ``xi = xi_max * tanh(xi_raw / xi_max)``.
     xi_scale: float = 1.0
     #: The dust-map prior on ``E`` (see ``ssm/dust.py``): the map value is a
     #: Gaussian observation of ``E / s`` with ``s`` learned per map (index 0,
@@ -244,7 +246,10 @@ class ModelConfig:
     #: means something.  Generous on purpose: 10 prior sigmas on theta, and a
     #: flux offset of a factor twenty.
     theta_bound_sigmas: float = 10.0
-    xi_bound: float = 3.0
+    #: Saturation scale of the smooth ``xi`` map:
+    #: ``xi = xi_max * tanh(xi_raw / xi_max)``.  ``xi_raw`` is unbounded and
+    #: has a Gaussian prior; this replaces the old hard clip at ``+-xi_bound``.
+    xi_max: float = 3.0
 
     # --- Gauss-Newton solver for the per-star parameters --------------------
     #: One sweep per batch is enough: the batch is large, so the global step is

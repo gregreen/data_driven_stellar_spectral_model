@@ -28,7 +28,7 @@ concatenated, so the solver does not care.
 
 Layout of the stack, in order:
 
-    [photometry (n_band), parallax (1), theta prior (4), xi prior (1)]
+    [photometry (n_band), parallax (1), theta prior (4), xi_raw prior (1)]
 
 Notes on the observables implemented so far
 -------------------------------------------

@@ -73,18 +73,15 @@ def _star(gp, cfg, grid, bandset, *, faint=0.1):
 # ---------------------------------------------------------------------------
 # Bounds on the latent
 # ---------------------------------------------------------------------------
-def test_every_latent_coordinate_is_bounded():
-    """All seven, not just distance and extinction.
-
-    The old guard clipped only ``ln r`` and ``ln E``, which is why the flux
-    offset was free to run to thirteen nepers.
-    """
+def test_the_six_bounded_latent_coordinates_are_bounded():
+    """All six except ``xi_raw``, which is controlled by its Gaussian prior."""
     cfg, _, _, _ = _setup()
     wild = jnp.asarray([1e3, -1e3, 1e3, -1e3, 1e3, -1e3, 1e3])
     out = np.asarray(latent.clip_latent(wild, cfg))
     assert np.all(np.isfinite(out))
-    for i in range(7):
+    for i in range(6):
         assert out[i] < 1e3, f"coordinate {i} was not bounded"
+    assert out[6] == pytest.approx(1e3)
 
 
 def test_the_bounds_leave_a_physical_star_alone():
@@ -93,10 +90,35 @@ def test_the_bounds_leave_a_physical_star_alone():
     assert np.allclose(np.asarray(latent.clip_latent(u, cfg)), np.asarray(u))
 
 
-def test_the_flux_offset_bound_is_the_configured_one():
-    cfg = ModelConfig(**{**TINY_CONFIG, "xi_bound": 2.0})
-    out = np.asarray(latent.clip_latent(jnp.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0]), cfg))
-    assert out[6] == pytest.approx(2.0)
+def test_xi_raw_is_unbounded_and_saturates_smoothly():
+    from ssm.extinction import xi_from_raw, xi_raw_from_xi
+
+    cfg = ModelConfig(**{**TINY_CONFIG, "xi_max": 2.0})
+    wild = jnp.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0])
+    out = np.asarray(latent.clip_latent(wild, cfg))
+    assert out[6] == pytest.approx(5.0)
+    xi = float(xi_from_raw(out[6], cfg.xi_max))
+    assert 1.9 < xi < cfg.xi_max
+    assert float(xi_raw_from_xi(xi, cfg.xi_max)) == pytest.approx(5.0, rel=1e-5)
+    assert float(xi_from_raw(0.0, cfg.xi_max)) == pytest.approx(0.0)
+    assert float(xi_from_raw(0.1, cfg.xi_max)) == pytest.approx(0.1, rel=1e-3)
+    # Very large raw values saturate to the physical limit without clipping raw.
+    huge = np.asarray(latent.clip_latent(
+        jnp.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 50.0]), cfg
+    ))
+    assert huge[6] == pytest.approx(50.0)
+    assert float(xi_from_raw(huge[6], cfg.xi_max)) <= cfg.xi_max
+
+
+def test_the_xi_prior_is_gaussian_in_xi_raw():
+    cfg, grid, bandset, gp = _setup()
+    u = jnp.asarray([0.0, 0.0, 4.0, 0.0, 0.0, np.log(0.2), 1.5])
+    obs = {
+        "prior_mean": jnp.asarray([0.0, 0.0, 4.0, 0.0]),
+        "prior_chol": jnp.asarray(np.eye(4), dtype=jnp.float32),
+    }
+    block = latent.prior_block(gp, obs, u, cfg)
+    assert float(block.r[4]) == pytest.approx(1.5 / cfg.xi_scale)
 
 
 # ---------------------------------------------------------------------------

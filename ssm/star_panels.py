@@ -352,6 +352,7 @@ class StarPanels:
         import matplotlib.pyplot as plt
 
         from .diagnostics import _wavelength_axis
+        from .extinction import xi_from_raw
         from .starplot import plot_star, photometry_points
 
         flux, latent = self._model_fluxes(gp, u_all)
@@ -387,12 +388,13 @@ class StarPanels:
             _wavelength_axis(ax, float(lam_um.min()), float(lam_um.max()))
             self._set_ylim(ax, data, k, photometry_points)
             teff = 5000.0 * np.exp(u[0] / 5.0)
+            xi_phys = float(xi_from_raw(u[6], self.cfg.xi_max))
             ax.text(
                 0.015, 0.97,
                 rf"model: $T_\mathrm{{eff}}={teff:.0f}$ K, [Fe/H]$={u[1]:+.2f}$, "
                 rf"$\log g={u[2]:.2f}$"
                 "\n"
-                rf"$d={np.exp(u[4]):.2f}$ kpc, $E={np.exp(u[5]):.3f}$, $\xi={u[6]:+.2f}$",
+                rf"$d={np.exp(u[4]):.2f}$ kpc, $E={np.exp(u[5]):.3f}$, $\xi={xi_phys:+.2f}$",
                 transform=ax.transAxes, va="top", ha="left", fontsize=6.5,
                 bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.85),
             )

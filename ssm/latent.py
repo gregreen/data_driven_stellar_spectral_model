@@ -2,12 +2,13 @@
 
 A star's latent vector is
 
-    u = (theta_0..theta_3, ln r, ln E, xi)
+    u = (theta_0..theta_3, ln r, ln E, xi_raw)
 
 and its negative log posterior (up to constants) is the objective the solver
-minimizes.  Every observable contributes a whitened residual; the Gaussian prior
-on theta contributes four more rows; ``xi`` contributes one.  Stacking them
-gives ``r(u)`` and ``J = dr/du``, and the Gauss-Newton step solves
+minimizes.  Physical ``xi = xi_max * tanh(xi_raw / xi_max)`` is derived inside
+``latent_ln_f``.  Every observable contributes a whitened residual; the
+Gaussian prior on theta contributes four more rows; ``xi_raw`` contributes one.
+Stacking them gives ``r(u)`` and ``J = dr/du``, and the Gauss-Newton step solves
 
     (J^T J + ridge) delta = -J^T r,     u <- u + step * delta
 
@@ -50,7 +51,7 @@ def evaluate_spectrum(gp, u, cfg, lam) -> Spectrum:
 
 
 def prior_block(gp, obs, u, cfg) -> Block:
-    """The priors on theta, xi and, where a dust map covers the star, on E.
+    """The priors on theta, xi_raw and, where a dust map covers the star, on E.
 
     Gaussian, hence weight 1.  **This is part of the objective the Gauss-Newton
     step maximizes**: a star's solution is the maximum of its likelihood times
@@ -65,6 +66,7 @@ def prior_block(gp, obs, u, cfg) -> Block:
     """
     chol = obs["prior_chol"]
     r_theta = chol.T @ (u[:4] - obs["prior_mean"])
+    # Gaussian prior on the unconstrained coordinate, not on physical xi.
     r_xi = (u[6] / cfg.xi_scale)[None]
     rows = [r_theta, r_xi]
     weights = [jnp.ones_like(r_theta), jnp.ones_like(r_xi)]
@@ -185,31 +187,34 @@ def clip_latent(u, cfg):
     """Keep a latent inside the region where the model means something.
 
     A Student-t likelihood is deliberately flat in its tails, so a star whose
-    prediction is badly wrong can walk a very long way in theta or xi at almost
-    no cost in deviance.  Left alone it reaches ``exp(ln f) ~ 1e11``, where the
+    prediction is badly wrong can walk a very long way in theta at almost no
+    cost in deviance.  Left alone it reaches ``exp(ln f) ~ 1e11``, where the
     deviance overflows float32 and ``inf - inf`` in the ``ln det`` term turns
     into a NaN -- which then kills the batch mean, the gradient, and every
     parameter in the model.
 
     The bounds are the ones the solver already applied to distance and
     extinction, extended to the stellar parameters and the flux offset, so that
-    every coordinate has one.
+    every coordinate has one.  ``xi_raw`` is deliberately left unbounded: its
+    Gaussian prior keeps it finite while physical ``xi`` saturates smoothly at
+    ``+-xi_max``.
     """
     mean = jnp.asarray(cfg.theta_mean)
     width = jnp.asarray(cfg.theta_scale) * cfg.theta_bound_sigmas
     lo = jnp.concatenate(
         [
             mean - width,
-            jnp.asarray([DISTANCE_BOUNDS[0], EXTINCTION_BOUNDS[0], -cfg.xi_bound]),
+            jnp.asarray([DISTANCE_BOUNDS[0], EXTINCTION_BOUNDS[0]]),
         ]
     )
     hi = jnp.concatenate(
         [
             mean + width,
-            jnp.asarray([DISTANCE_BOUNDS[1], EXTINCTION_BOUNDS[1], cfg.xi_bound]),
+            jnp.asarray([DISTANCE_BOUNDS[1], EXTINCTION_BOUNDS[1]]),
         ]
     )
-    return jnp.clip(u, lo, hi)
+    bounded = jnp.clip(u[..., :6], lo, hi)
+    return jnp.concatenate([bounded, u[..., 6:]], axis=-1)
 
 
 def solve_star(gp, u, obs, cfg, bandset):

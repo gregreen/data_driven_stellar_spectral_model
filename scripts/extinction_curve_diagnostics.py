@@ -208,11 +208,13 @@ def main() -> None:
     lines.append("")
     lines.append("top stars by weighted change ('both', refit): source_id  E  xi  Teff  d(dev)  by block")
     order = np.argsort(-per_star * weights)[:15]
+    from ssm.extinction import xi_from_raw
     for k in order:
         i = idx[k]
         teff = 5000.0 * np.exp(latent[i, 0] / 5.0)
+        xi_phys = float(xi_from_raw(latent[i, 6], cfg.xi_max))
         blocks = " ".join(f"{b}:{res['refit'][b][k]:+.1f}" for b in ed.BLOCKS)
-        lines.append(f"  {obs['source_id'][i]}  E={e_fit[i]:.2f}  xi={latent[i, 6]:+.2f}  T={teff:.0f}  "
+        lines.append(f"  {obs['source_id'][i]}  E={e_fit[i]:.2f}  xi={xi_phys:+.2f}  T={teff:.0f}  "
                      f"{per_star[k]:+.1f}  {blocks}")
     text = "\n".join(lines)
     print("\n" + text)

@@ -90,15 +90,45 @@ def test_parallax_score_matches_the_likelihood_residual_convention():
     assert shifted[0] == pytest.approx(1.0)
 
 
-def test_bound_fractions_and_xi_bound():
+def test_bound_fractions_and_xi_saturation():
+    from ssm.extinction import xi_raw_from_xi
+
     cfg = ModelConfig()
     lo, hi = latent_bounds(cfg)
-    assert hi[6] == cfg.xi_bound and lo[6] == -cfg.xi_bound
+    assert len(lo) == len(hi) == 6
     u = np.zeros((4, 7))
-    u[0, 6] = cfg.xi_bound
-    u[1, 6] = -cfg.xi_bound
+    u[0, 0] = hi[0]
+    raw = float(xi_raw_from_xi(0.995 * cfg.xi_max, cfg.xi_max))
+    u[1, 6] = raw
     frac = bound_fractions(u, cfg)
-    assert frac[6] == pytest.approx(0.5)
+    assert frac[0] == pytest.approx(0.25)
+    assert frac[6] == pytest.approx(0.25)
+
+
+def test_xi_hist_ylim_follows_the_histogram_not_the_prior_tail():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from ssm.extinction import xi_from_raw
+
+    cfg = ModelConfig()
+    obs, latent = _table()
+    panels = ParameterPanels.for_stage(obs, cfg, np.arange(len(latent)))
+    xi = np.asarray(xi_from_raw(latent[:, 6], cfg.xi_max), dtype=float)
+    fig, ax = plt.subplots()
+    try:
+        panels._xi_hist(ax, xi)
+        density, _ = np.histogram(
+            xi, bins=np.linspace(-cfg.xi_max, cfg.xi_max, 61), density=True
+        )
+        peak = float(density[density > 0.0].max())
+        lo, hi = ax.get_ylim()
+        assert hi == pytest.approx(1.5 * peak, rel=1e-6)
+        assert lo >= 1.0e-6 * peak
+    finally:
+        plt.close(fig)
 
 
 def test_draw_writes_a_finite_parameter_figure(tmp_path):

@@ -7,8 +7,8 @@ the catalog prior:
 
 * the four stellar parameters ``theta`` in physical units, including a Kiel
   diagram with the prior density overlaid as contours;
-* the distance, extinction and ``xi`` distributions, with the hard bounds made
-  visible;
+* the distance, extinction and physical ``xi`` distributions, with the smooth
+  saturation limits made visible;
 * the per-parameter scores ``(theta_i - prior_mean_i) / sigma_i``, where
   ``sigma_i`` is the square root of the diagonal of ``prior_cov``;
 * two-dimensional diagnostics ``(xi, E)`` and ``(s_logg, s_parallax)``, the
@@ -28,6 +28,8 @@ from typing import Optional
 
 import numpy as np
 
+from .extinction import xi_from_raw
+
 log = logging.getLogger(__name__)
 
 #: Physical labels for the four stellar parameters (the order of ``theta``).
@@ -46,7 +48,7 @@ SCORE_LABELS = (
     r"$s_{[\alpha/\mathrm{Fe}]}$",
 )
 
-#: Labels for the seven hard-bound coordinates.
+#: Labels for the six hard-bound coordinates plus the xi saturation fraction.
 BOUND_LABELS = (
     r"$\theta_0$",
     r"$\theta_1$",
@@ -54,8 +56,10 @@ BOUND_LABELS = (
     r"$\theta_3$",
     r"$\ln r$",
     r"$\ln E$",
-    r"$\xi$",
+    r"$\xi$ sat.",
 )
+#: Fraction of the saturation scale above which xi is reported as saturated.
+XI_SATURATION_FRACTION = 0.99
 
 #: ``10^(1/5)`` conversion from ``theta_0 = 5 ln(T / 5000 K)`` to log10 Teff.
 _LOG10_5000 = float(np.log10(5000.0))
@@ -100,26 +104,32 @@ def parallax_scores(
 
 
 def latent_bounds(cfg) -> tuple[np.ndarray, np.ndarray]:
-    """The lower/upper hard bounds used by :func:`ssm.latent.clip_latent`."""
+    """The lower/upper hard bounds used by :func:`ssm.latent.clip_latent`.
+
+    ``xi_raw`` is unbounded, so only the six bounded coordinates are returned.
+    """
     from .latent import DISTANCE_BOUNDS, EXTINCTION_BOUNDS
 
     mean = np.asarray(cfg.theta_mean, dtype=float)
     width = np.asarray(cfg.theta_scale, dtype=float) * cfg.theta_bound_sigmas
-    lo = np.concatenate([mean - width, [DISTANCE_BOUNDS[0], EXTINCTION_BOUNDS[0], -cfg.xi_bound]])
-    hi = np.concatenate([mean + width, [DISTANCE_BOUNDS[1], EXTINCTION_BOUNDS[1], cfg.xi_bound]])
+    lo = np.concatenate([mean - width, [DISTANCE_BOUNDS[0], EXTINCTION_BOUNDS[0]]])
+    hi = np.concatenate([mean + width, [DISTANCE_BOUNDS[1], EXTINCTION_BOUNDS[1]]])
     return lo, hi
 
 
 def bound_fractions(u, cfg) -> np.ndarray:
-    """Fraction of stars at each of the seven hard latent bounds."""
+    """Fractions at the six hard bounds and of stars near xi saturation."""
     u = np.asarray(u, dtype=float)
     if u.ndim != 2 or u.shape[0] == 0:
         return np.zeros(7, dtype=float)
     lo, hi = latent_bounds(cfg)
-    at = np.isclose(u, lo, rtol=0.0, atol=1.0e-5) | np.isclose(
-        u, hi, rtol=0.0, atol=1.0e-5
+    at = np.isclose(u[:, :6], lo, rtol=0.0, atol=1.0e-5) | np.isclose(
+        u[:, :6], hi, rtol=0.0, atol=1.0e-5
     )
-    return at.mean(axis=0)
+    hard = at.mean(axis=0)
+    xi = np.asarray(xi_from_raw(u[:, 6], cfg.xi_max), dtype=float)
+    saturated = np.mean(np.abs(xi) >= XI_SATURATION_FRACTION * float(cfg.xi_max))
+    return np.concatenate([hard, [saturated]])
 
 
 def _plt():
@@ -274,7 +284,8 @@ class ParameterPanels:
             "extinction",
             prior_label="dust prior",
         )
-        self._xi_hist(axes[7], u[:, 6])
+        xi = np.asarray(xi_from_raw(u[:, 6], self.cfg.xi_max), dtype=float)
+        self._xi_hist(axes[7], xi)
 
         # Row 3: the four marginal prior scores.
         scores = theta_scores(
@@ -292,11 +303,11 @@ class ParameterPanels:
         self._density2d(
             axes[12],
             log_e,
-            u[:, 6],
+            xi,
             r"$\log_{10} E$ [nepers]",
             r"$\xi$",
             r"$(\xi,\ E)$",
-            hlines=(-self.cfg.xi_bound, self.cfg.xi_bound),
+            hlines=(-self.cfg.xi_max, self.cfg.xi_max),
         )
         s_parallax = parallax_scores(
             u,
@@ -320,6 +331,8 @@ class ParameterPanels:
 
         if title:
             fig.suptitle(title, fontsize=10)
+        for ax in axes:
+            ax.grid(alpha=0.1)
         fig.tight_layout()
         path.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(path, dpi=130)
@@ -393,7 +406,7 @@ class ParameterPanels:
         ax.set_ylabel(r"$\log g$", fontsize=8)
         ax.set_title("Kiel diagram (fitted density; prior contours)", fontsize=9)
         ax.tick_params(labelsize=7)
-        ax.grid(alpha=0.2)
+        ax.grid(alpha=0.1)
         if px.size:
             ax.legend(fontsize=6, loc="best")
 
@@ -437,41 +450,56 @@ class ParameterPanels:
         ax.set_yscale("log")
         ax.set_title(name, fontsize=9)
         ax.tick_params(labelsize=7)
-        ax.grid(alpha=0.2, which="both", lw=0.4)
+        ax.grid(alpha=0.1, which="both", lw=0.4)
         ax.legend(fontsize=6, loc="best")
+
+    def _xi_prior_pdf(self, xi) -> np.ndarray:
+        """Induced physical prior for Gaussian ``xi_raw`` through tanh."""
+        xi = np.asarray(xi, dtype=float)
+        bound = float(self.cfg.xi_max)
+        ratio = np.clip(xi / bound, -1.0 + 1.0e-9, 1.0 - 1.0e-9)
+        raw = bound * np.arctanh(ratio)
+        scale = float(self.cfg.xi_scale)
+        jacobian = 1.0 / (1.0 - ratio**2)
+        return _normal_pdf(raw / scale) / scale * jacobian
 
     def _xi_hist(self, ax, xi) -> None:
         xi = np.asarray(xi, dtype=float)
         xi = xi[np.isfinite(xi)]
-        bound = float(self.cfg.xi_bound)
+        bound = float(self.cfg.xi_max)
         if xi.size == 0:
             ax.text(0.5, 0.5, "no xi values", ha="center", va="center",
                     transform=ax.transAxes, fontsize=8)
             return
-        bins = np.linspace(-1.05 * bound, 1.05 * bound, 61)
+        bins = np.linspace(-bound, bound, 61)
         ax.hist(
             xi, bins=bins, density=True, histtype="stepfilled", alpha=0.55,
             color="tab:blue", label="fitted",
         )
-        grid = np.linspace(-1.05 * bound, 1.05 * bound, 300)
-        scale = float(self.cfg.xi_scale)
-        ax.plot(grid, _normal_pdf(grid / scale) / scale, color="k", lw=1.0,
+        density, _ = np.histogram(xi, bins=bins, density=True)
+        positive = density[density > 0.0]
+        if positive.size:
+            peak = float(positive.max())
+            floor = max(float(positive.min()) * 0.5, peak * 1.0e-6)
+            ax.set_ylim(floor, peak * 1.5)
+        grid = np.linspace(-0.999 * bound, 0.999 * bound, 400)
+        ax.plot(grid, self._xi_prior_pdf(grid), color="k", lw=1.0,
                 ls="--", label="prior")
         for v in (-bound, bound):
             ax.axvline(v, color="tab:red", lw=0.9, ls=":")
-        near = np.abs(np.abs(xi) - bound) <= 1.0e-4
+        near = np.abs(xi) >= XI_SATURATION_FRACTION * bound
         ax.text(
             0.02, 0.97,
-            f"n={xi.size}\nclipped={near.mean():.1%} ({int(near.sum())})",
+            f"n={xi.size}\nnear sat.={near.mean():.1%} ({int(near.sum())})",
             transform=ax.transAxes, va="top", ha="left", fontsize=6.5,
             bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="0.7", alpha=0.85),
         )
         ax.set_xlabel(r"$\xi$", fontsize=8)
         ax.set_ylabel("density", fontsize=8)
         ax.set_yscale("log")
-        ax.set_title(r"$\xi$ distribution (hard bounds dotted)", fontsize=9)
+        ax.set_title(r"$\xi$ distribution (saturation limit dotted)", fontsize=9)
         ax.tick_params(labelsize=7)
-        ax.grid(alpha=0.2, which="both", lw=0.4)
+        ax.grid(alpha=0.1, which="both", lw=0.4)
         ax.legend(fontsize=6, loc="best")
 
     def _score_hist(self, ax, values, xlabel: str, title: str) -> None:
@@ -510,7 +538,7 @@ class ParameterPanels:
         ax.set_yscale("log")
         ax.set_title(title, fontsize=9)
         ax.tick_params(labelsize=7)
-        ax.grid(alpha=0.2, which="both", lw=0.4)
+        ax.grid(alpha=0.1, which="both", lw=0.4)
         ax.legend(fontsize=6, loc="best")
 
     def _density2d(
@@ -548,7 +576,7 @@ class ParameterPanels:
         ax.set_ylabel(ylabel, fontsize=8)
         ax.set_title(title, fontsize=9)
         ax.tick_params(labelsize=7)
-        ax.grid(alpha=0.2)
+        ax.grid(alpha=0.1)
 
     def _dust_prior_E(self, gp) -> np.ndarray:
         """Dust-prior mean E in nepers, or NaN without a tier."""
@@ -598,7 +626,7 @@ class ParameterPanels:
         for i, value in enumerate(frac):
             if value > 0.0:
                 ax.text(i, value, f"{value:.1%}", ha="center", va="bottom", fontsize=5.5)
-        ax.set_ylabel("fraction at bound", fontsize=8)
-        ax.set_title("hard latent-bound fractions", fontsize=9)
+        ax.set_ylabel("fraction", fontsize=8)
+        ax.set_title("latent bounds and xi saturation", fontsize=9)
         ax.tick_params(labelsize=7)
-        ax.grid(alpha=0.2, axis="y")
+        ax.grid(alpha=0.1, axis="y")

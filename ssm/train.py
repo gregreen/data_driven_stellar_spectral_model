@@ -485,7 +485,8 @@ def fix_latents(gp: GlobalParams, u_batch, obs_batch):
     theta and ``ln r`` are already at the catalog mean and the parallax distance
     (``initial_latent``) and never move.  ``E`` is the dust-map value times the
     learned scale ``s`` -- *differentiable in s*, which is how the dust scales get
-    learned while the stars stay fixed -- and ``xi`` is zero.
+    learned while the stars stay fixed -- and ``xi_raw`` is zero (so physical
+    ``xi`` is zero).
     """
     u = u_batch.at[:, 6].set(0.0)
     if "E_tier" in obs_batch:

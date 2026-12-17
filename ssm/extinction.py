@@ -75,13 +75,33 @@ def initial_dln_r(grid: WavelengthGrid) -> np.ndarray:
     return 0.15 * u / np.max(np.abs(u))
 
 
+def xi_from_raw(xi_raw, xi_max):
+    """Map an unconstrained ``xi_raw`` to physical ``xi`` with smooth saturation.
+
+    ``xi = xi_max * tanh(xi_raw / xi_max)`` is near-identity at the origin,
+    approaches ``+-xi_max`` smoothly, and has a Gaussian prior on ``xi_raw``.
+    """
+    import jax.numpy as jnp
+
+    raw = jnp.asarray(xi_raw)
+    return xi_max * jnp.tanh(raw / xi_max)
+
+
+def xi_raw_from_xi(xi, xi_max):
+    """Inverse of :func:`xi_from_raw` (NumPy, for diagnostics and reports)."""
+    import numpy as np
+
+    ratio = np.clip(np.asarray(xi, dtype=float) / float(xi_max), -1.0 + 1.0e-7, 1.0 - 1.0e-7)
+    return float(xi_max) * np.arctanh(ratio)
+
+
 def extinction_ratio(ln_r0, dln_r, xi, lam, ref_wavelength=EXTINCTION_REF_WAVELENGTH):
     """``R(lambda | xi)`` with ``R(ref) = 1`` (JAX-compatible).
 
     Parameters
     ----------
     ln_r0, dln_r : array, shape (n_wave,)
-    xi : scalar or array, shape (...)
+    xi : scalar or array, shape (...) -- physical xi, after :func:`xi_from_raw`
     lam : array, shape (n_wave,)
     """
     import jax.numpy as jnp
